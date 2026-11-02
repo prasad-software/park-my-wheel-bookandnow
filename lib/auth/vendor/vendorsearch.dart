@@ -17,6 +17,7 @@ import 'package:mywheels/auth/vendor/vendorcreatebooking.dart';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:mywheels/services/local_db_service.dart';
 import 'package:mywheels/auth/vendor/booking_ticket_dialog.dart';
+import 'package:mywheels/services/usb_relay_service.dart';
 import 'package:mywheels/utils/vehicle_image_widget.dart';
 
 class GlobalVendorSearchCache {
@@ -146,6 +147,7 @@ class _vSearchScreenState extends State<vSearchScreen>
                           GlobalVendorDashCache.bikesCompleted = null;
                           GlobalVendorDashCache.othersCompleted = null;
                           LocalDbService.markBookingCompletedOffline(bookingId);
+                          UsbRelayService.autoOpenIfEnabled(event: 'exit');
 
                           final now = DateTime.now();
                           final formattedDate = DateFormat(
@@ -675,6 +677,8 @@ class _vSearchScreenState extends State<vSearchScreen>
         amount: double.tryParse(currentAmount) ?? finalTotal,
         paymentMode: paymentMode,
       );
+      // Auto-open barrier on exit if enabled
+      UsbRelayService.autoOpenIfEnabled(event: 'exit');
 
       if (mounted) {
         setState(() {
@@ -970,6 +974,8 @@ class _vSearchScreenState extends State<vSearchScreen>
             amount: double.tryParse(requestBody['totalamout']?.toString() ?? requestBody['amount']?.toString() ?? '0') ?? parkingCharge,
             paymentMode: paymentMode,
           );
+          // Auto-open barrier on exit if enabled
+          UsbRelayService.autoOpenIfEnabled(event: 'exit');
           if (mounted) {
             ScaffoldMessenger.of(context).showSnackBar(
               SnackBar(
@@ -1006,6 +1012,8 @@ class _vSearchScreenState extends State<vSearchScreen>
             ),
             paymentMode: paymentMode,
           );
+          // Auto-open barrier on exit if enabled
+          UsbRelayService.autoOpenIfEnabled(event: 'exit');
 
           if (mounted) {
             ScaffoldMessenger.of(context).showSnackBar(

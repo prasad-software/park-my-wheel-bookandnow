@@ -20,7 +20,9 @@ import 'package:mywheels/auth/vendor/vendorcreatebooking.dart';
 import 'package:mywheels/auth/vendor/vendornotificationpage.dart';
 import 'package:mywheels/auth/vendor/vendorsearch.dart';
 import 'package:mywheels/auth/vendor/booking_ticket_dialog.dart';
+import 'package:mywheels/auth/vendor/gate_control_dialog.dart';
 import 'package:mywheels/auth/vendor/vendorsubscriptionapply.dart';
+import 'package:mywheels/services/usb_relay_service.dart';
 import 'package:mywheels/config/authconfig.dart';
 import 'package:mywheels/config/colorcode.dart';
 import 'dart:convert';
@@ -988,8 +990,48 @@ class _HomeScreenState extends State<vendordashScreen>
                             ),
                           ),
 
-                          // Spacer to push the CircleAvatar to the far right
+                          // Spacer to push the action buttons to the far right
                           const Spacer(),
+
+                          // Boom Barrier / Gate Control Button
+                          GestureDetector(
+                            onTap: () {
+                              GateControlDialog.show(context);
+                            },
+                            onLongPress: () async {
+                              final res = await UsbRelayService.openGate();
+                              if (context.mounted) {
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  SnackBar(
+                                    content: Text(res['success'] == true
+                                        ? 'Opening Boom Barrier...'
+                                        : (res['message']?.toString() ?? 'Gate trigger failed')),
+                                    duration: const Duration(seconds: 2),
+                                  ),
+                                );
+                              }
+                            },
+                            child: Container(
+                              margin: const EdgeInsets.only(right: 10),
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                border: Border.all(
+                                  color: ColorUtils.primarycolor(),
+                                  width: 0.5,
+                                ),
+                              ),
+                              child: CircleAvatar(
+                                radius: 18,
+                                backgroundColor: Colors.white,
+                                child: Icon(
+                                  Icons.door_sliding_outlined,
+                                  size: 22,
+                                  color: ColorUtils.primarycolor(),
+                                ),
+                              ),
+                            ),
+                          ),
+
                           GestureDetector(
                             onTap: () {
                               Navigator.push(

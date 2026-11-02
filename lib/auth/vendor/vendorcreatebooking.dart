@@ -33,6 +33,7 @@ import 'upi_payment_qr.dart';
 import 'package:pretty_qr_code/pretty_qr_code.dart';
 import 'vendorsearch.dart';
 import 'package:mywheels/services/plutus_smart.dart';
+import 'package:mywheels/services/usb_relay_service.dart';
 
 class vendorChooseParkingPage extends StatefulWidget {
   final String vendorid;
@@ -1819,6 +1820,8 @@ class _ChooseParkingPageState extends State<vendorChooseParkingPage> {
         ); // Debugging success message
 
         if (responseBody['message'] == 'Booking created successfully') {
+          // Auto-open barrier on entry check-in if enabled
+          UsbRelayService.autoOpenIfEnabled(event: 'entry');
           setState(() {
             _isLoading = false;
             _activeLoadingButton = '';
@@ -2184,6 +2187,8 @@ class _ChooseParkingPageState extends State<vendorChooseParkingPage> {
           decoded,
         );
         if (responseBody['message'] == 'Booking created successfully') {
+          // Auto-open barrier on entry check-in if enabled
+          UsbRelayService.autoOpenIfEnabled(event: 'entry');
           final String bookingId = responseBody['bookingId']?.toString() ?? '';
           final String invoiceId =
               UniversalPrintHelper.extractInvoiceIdFromJson(responseBody);
@@ -2477,6 +2482,8 @@ class _ChooseParkingPageState extends State<vendorChooseParkingPage> {
           decoded,
         );
         if (responseBody['message'] == 'Booking created successfully') {
+          // Auto-open barrier on entry check-in if enabled
+          UsbRelayService.autoOpenIfEnabled(event: 'entry');
           // Immediately dismiss button loading spinner so digital ticket opens instantly (~0.15s)
           setState(() {
             _isLoading = false;
@@ -4502,6 +4509,8 @@ class _ChooseParkingPageState extends State<vendorChooseParkingPage> {
           decoded,
         );
         if (responseBody['message'] == 'Booking created successfully') {
+          // Auto-open barrier on exit if enabled
+          UsbRelayService.autoOpenIfEnabled(event: 'exit');
           final String bookingId = responseBody['bookingId']?.toString() ?? '';
           final String invoiceId =
               UniversalPrintHelper.extractInvoiceIdFromJson(responseBody);

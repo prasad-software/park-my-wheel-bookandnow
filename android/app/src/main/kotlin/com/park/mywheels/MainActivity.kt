@@ -14,11 +14,13 @@ import io.flutter.plugin.common.MethodChannel.Result
 
 class MainActivity : FlutterActivity() {
     private val CHANNEL = "PLUTUS-API"
+    private val RELAY_CHANNEL = "COM.PARKMYWHEELS/RELAY"
     private val PLUTUS_SMART_ACTION = "com.pinelabs.masterapp.SERVER"
     private val PLUTUS_SMART_PACKAGE = "com.pinelabs.masterapp"
     private var isServiceBound = false
     private var mService: IBinder? = null
     private var pendingResult: Result? = null
+    private var relayHelper: UsbSerialRelayHelper? = null
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
@@ -37,6 +39,53 @@ class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
 
+        // Initialize USB Serial Relay Helper
+        relayHelper = UsbSerialRelayHelper(this)
+
+        // Register USB Serial Relay MethodChannel
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, RELAY_CHANNEL).setMethodCallHandler { call, result ->
+            val helper = relayHelper
+            if (helper == null) {
+                result.error("NOT_INITIALIZED", "Relay helper is not initialized", null)
+                return@setMethodCallHandler
+            }
+
+            when (call.method) {
+                "openRelay" -> {
+                    val relayNumber = call.argument<Int>("relayNumber") ?: 1
+                    helper.openRelay(relayNumber) { success, message ->
+                        result.success(mapOf("success" to success, "message" to message))
+                    }
+                }
+                "closeRelay" -> {
+                    val relayNumber = call.argument<Int>("relayNumber") ?: 1
+                    helper.closeRelay(relayNumber) { success, message ->
+                        result.success(mapOf("success" to success, "message" to message))
+                    }
+                }
+                "pulseRelay" -> {
+                    val relayNumber = call.argument<Int>("relayNumber") ?: 1
+                    val delayMs = (call.argument<Number>("delayMs")?.toLong()) ?: 500L
+                    helper.pulseRelay(relayNumber, delayMs) { success, message ->
+                        result.success(mapOf("success" to success, "message" to message))
+                    }
+                }
+                "isDeviceConnected" -> {
+                    result.success(helper.isDeviceConnected())
+                }
+                "getDeviceStatus" -> {
+                    result.success(helper.getDeviceStatus())
+                }
+                "requestPermission" -> {
+                    helper.requestPermission { success, message ->
+                        result.success(mapOf("success" to success, "message" to message))
+                    }
+                }
+                else -> result.notImplemented()
+            }
+        }
+
+        // PineLabs Plutus API Channel
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL).setMethodCallHandler { call, result ->
             when (call.method) {
                 "bindToService" -> bindToService(result)
@@ -169,6 +218,8 @@ class MainActivity : FlutterActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        relayHelper?.unregisterReceiver()
+        relayHelper = null
         if (isServiceBound) {
             unbindService(serviceConnection)
             isServiceBound = false
