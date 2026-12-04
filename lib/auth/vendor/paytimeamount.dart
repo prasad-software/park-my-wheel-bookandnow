@@ -1,8 +1,10 @@
+import 'dart:io';
 import 'package:intl/intl.dart';
 import 'package:mywheels/auth/vendor/booking_ticket_dialog.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'package:connectivity_plus/connectivity_plus.dart';
+import 'package:mywheels/utils/offline_alert_helper.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:mywheels/services/local_db_service.dart';
 import 'dart:math';
@@ -19,6 +21,8 @@ import 'vendorcreatebooking.dart';
 
 import '../../config/authconfig.dart';
 import '../../config/colorcode.dart';
+import 'package:mywheels/services/barrier_service.dart';
+import 'package:mywheels/services/bluetooth_relay_service.dart';
 
 class Exitpage extends StatefulWidget {
   final String vendorid;
@@ -43,6 +47,7 @@ class Exitpage extends StatefulWidget {
   final String valetCharge;
   final String? amount;
   final double? maxCap;
+  final List<dynamic>? initialParkingCharges;
   const Exitpage({
     super.key,
     required this.bookingid,
@@ -67,6 +72,7 @@ class Exitpage extends StatefulWidget {
     this.valetCharge = '0',
     this.amount,
     this.maxCap,
+    this.initialParkingCharges,
   });
 
   @override
@@ -97,18 +103,111 @@ class _ExitpageState extends State<Exitpage> {
   String? _vendorUpiId;
   String? _vendorName;
   double maxCap = 0.0;
+  bool _isExiting = false;
+
+  double _getEffectiveValetAmount(Bookingdata booking) {
+    // Passes and subscriptions (weekly, 15days, 12, full day, 48, 72) never have valet charge
+    final String sts = booking.sts.isNotEmpty ? booking.sts : widget.sts;
+    final String bType =
+        booking.bookType.isNotEmpty
+            ? booking.bookType
+            : (booking.bookingtype.isNotEmpty
+                ? booking.bookingtype
+                : widget.bookType);
+    final String tempType = widget.bookingtypetemporary;
+    if (isPassOrSubscriptionSts(sts, bType) ||
+        isPassOrSubscriptionSts(tempType) ||
+        !_isInstant()) {
+      return 0.0;
+    }
+
+    final bool hasValet = booking.isValet || widget.isValet;
+    if (!hasValet) return 0.0;
+
+    final String vt =
+        (booking.vehicletype.isNotEmpty
+                ? booking.vehicletype
+                : widget.vehicletype)
+            .trim()
+            .toLowerCase();
+    final bool isCar = vt.isEmpty || vt.contains('car');
+    if (!isCar) return 0.0;
+
+    double amt = double.tryParse(booking.valetCharge) ?? 0.0;
+    if (amt <= 0.0) {
+      amt = double.tryParse(widget.valetCharge) ?? 0.0;
+    }
+    return amt;
+  }
+
+  double _calculateEffectiveTotal(Bookingdata booking) {
+    double base = calculatePayableAmount(
+      booking.payableDuration,
+      booking.bookType,
+      booking.parkeddate,
+      booking.parkedtime,
+      sts: booking.sts,
+      bookingBaseAmount: booking.amount,
+    );
+    double valet = _getEffectiveValetAmount(booking);
+    double total = base + valet;
+    if (maxCap > 0 && total > maxCap && _isInstant()) {
+      total = maxCap;
+    }
+    return total;
+  }
 
   bool _isInstant() {
     final sts = widget.sts.trim().toLowerCase();
     final bType = widget.bookType.trim().toLowerCase();
     final tempType = widget.bookingtypetemporary.trim().toLowerCase();
-    if (['subscription', 'weekly', '15day', 'monthly'].contains(tempType)) return false;
-    if (['subscription', 'weekly', '15day', 'monthly'].contains(sts)) return false;
+    if (['subscription', 'weekly', '15day', 'monthly'].contains(tempType))
+      return false;
+    if (['subscription', 'weekly', '15day', 'monthly'].contains(sts))
+      return false;
     if (RegExp(r'^\d+hr$', caseSensitive: false).hasMatch(sts)) return false;
-    if (['weekly', 'monthly', 'subscription', '12 hours', '24 hours', '48 hours', '72 hours', 'fullday', 'full day', 'pass'].contains(bType)) {
+    if ([
+      'weekly',
+      'monthly',
+      'subscription',
+      '12 hours',
+      '24 hours',
+      '48 hours',
+      '72 hours',
+      'fullday',
+      'full day',
+      'pass',
+    ].contains(bType)) {
       return false;
     }
     return true;
+  }
+
+  List<Exitcharge> _convertInitialCharges(List<dynamic>? raw) {
+    if (raw == null || raw.isEmpty) return [];
+    List<Exitcharge> result = [];
+    for (var item in raw) {
+      if (item is Exitcharge) {
+        result.add(item);
+      } else if (item is Map<String, dynamic>) {
+        result.add(Exitcharge.fromJson(item));
+      } else if (item is Map) {
+        result.add(Exitcharge(
+          type: item['type']?.toString() ?? '',
+          amount: double.tryParse(item['amount']?.toString() ?? '0') ?? 0.0,
+          fullDayCharge: item['fullDayCharge']?.toString() ?? '',
+        ));
+      } else {
+        try {
+          result.add(Exitcharge(
+            type: (item as dynamic).type?.toString() ?? '',
+            amount: double.tryParse((item as dynamic).amount?.toString() ?? '0') ?? 0.0,
+            fullDayCharge: (item as dynamic).fullDayCharge?.toString() ?? '',
+          ));
+        } catch (_) {}
+      }
+    }
+    return result;
   }
 
   @override
@@ -117,16 +216,22 @@ class _ExitpageState extends State<Exitpage> {
     _paymentMode = widget.paymentMode;
     maxCap = widget.maxCap ?? 0.0;
     selectedDateTime = DateTime.now();
+    if (widget.initialParkingCharges != null &&
+        widget.initialParkingCharges!.isNotEmpty) {
+      parkingCharges = _convertInitialCharges(widget.initialParkingCharges);
+    }
     _loadExitData();
   }
 
   Future<void> _loadExitData() async {
     try {
-      final response = await http.get(
-        Uri.parse(
-          '${ApiConfig.baseUrl}vendor/fast-exit-data/${widget.bookingid}',
-        ),
-      );
+      final response = await http
+          .get(
+            Uri.parse(
+              '${ApiConfig.baseUrl}vendor/fast-exit-data/${widget.bookingid}',
+            ),
+          )
+          .timeout(const Duration(seconds: 3));
       if (!mounted) return;
       if (response.statusCode == 200) {
         final data = json.decode(response.body);
@@ -150,6 +255,42 @@ class _ExitpageState extends State<Exitpage> {
               (c['type'] ?? '').toString().toLowerCase().contains('full day'),
         );
         final fdType = hasFull ? 'Full Day' : 'FullDay';
+
+        final bool isValet =
+            (data['isValet'] == true ||
+                data['isValet']?.toString().toLowerCase() == 'true') ||
+            widget.isValet;
+
+        String rawValetCharge =
+            (data['valetCharge'] != null &&
+                    data['valetCharge'].toString() != '0' &&
+                    data['valetCharge'].toString().isNotEmpty)
+                ? data['valetCharge'].toString()
+                : widget.valetCharge;
+
+        if (isValet && (double.tryParse(rawValetCharge) ?? 0.0) == 0.0) {
+          try {
+            final vCharge = charges.firstWhere((c) {
+              final t = c.type.toLowerCase();
+              return t.contains('valet') ||
+                  t.contains('vale') ||
+                  t.contains('valte');
+            });
+            if (vCharge.amount > 0) {
+              rawValetCharge = vCharge.amount.toString();
+            }
+          } catch (_) {}
+        }
+
+        if (isValet && (double.tryParse(rawValetCharge) ?? 0.0) == 0.0) {
+          try {
+            final prefs = await SharedPreferences.getInstance();
+            final saved = prefs.getString('valetCharge_${widget.vendorid}');
+            if (saved != null && (double.tryParse(saved) ?? 0.0) > 0) {
+              rawValetCharge = saved;
+            }
+          } catch (_) {}
+        }
 
         final bd = Bookingdata(
           id: widget.bookingid,
@@ -185,19 +326,24 @@ class _ExitpageState extends State<Exitpage> {
           invoice: '',
           exitvehicledate: '',
           exitvehicletime: '',
-          isValet: data['isValet'] ?? false,
-          valetCharge: data['valetCharge']?.toString() ?? "0",
+          isValet: isValet,
+          valetCharge: rawValetCharge,
         );
 
         double fetchedCap = (data['maxCap'] as num?)?.toDouble() ?? 0.0;
         if (fetchedCap == 0.0) {
           final vType = widget.vehicletype.toLowerCase();
           if (vType.contains('bike')) {
-            fetchedCap = double.tryParse(data['maxBikeAmount']?.toString() ?? '0') ?? 0.0;
+            fetchedCap =
+                double.tryParse(data['maxBikeAmount']?.toString() ?? '0') ??
+                0.0;
           } else if (vType.contains('car')) {
-            fetchedCap = double.tryParse(data['maxCarAmount']?.toString() ?? '0') ?? 0.0;
+            fetchedCap =
+                double.tryParse(data['maxCarAmount']?.toString() ?? '0') ?? 0.0;
           } else {
-            fetchedCap = double.tryParse(data['maxOthersAmount']?.toString() ?? '0') ?? 0.0;
+            fetchedCap =
+                double.tryParse(data['maxOthersAmount']?.toString() ?? '0') ??
+                0.0;
           }
         }
         if (fetchedCap == 0.0 && GlobalVendorDashCache.vendor != null) {
@@ -242,6 +388,10 @@ class _ExitpageState extends State<Exitpage> {
           '${ApiConfig.baseUrl}vendor/getchargesdata/${widget.vendorid}',
         );
 
+        final vendorData = (vendorDataResponse != null && vendorDataResponse['data'] != null)
+            ? vendorDataResponse['data'] as Map<String, dynamic>
+            : null;
+
         if (maxCap == 0.0 && GlobalVendorDashCache.vendor != null) {
           final v = GlobalVendorDashCache.vendor!;
           final vType = widget.vehicletype.toLowerCase();
@@ -252,53 +402,83 @@ class _ExitpageState extends State<Exitpage> {
           } else {
             maxCap = v.maxOthersAmount;
           }
-        } else if (maxCap == 0.0 && vendorDataResponse != null && vendorDataResponse['data'] != null) {
-          final vData = vendorDataResponse['data'];
+        } else if (maxCap == 0.0 && vendorData != null) {
           final vType = widget.vehicletype.toLowerCase();
           if (vType.contains('bike')) {
-            maxCap = double.tryParse(vData['maxBikeAmount']?.toString() ?? '0') ?? 0.0;
+            maxCap =
+                double.tryParse(vendorData['maxBikeAmount']?.toString() ?? '0') ??
+                0.0;
           } else if (vType.contains('car')) {
-            maxCap = double.tryParse(vData['maxCarAmount']?.toString() ?? '0') ?? 0.0;
+            maxCap =
+                double.tryParse(vendorData['maxCarAmount']?.toString() ?? '0') ??
+                0.0;
           } else {
-            maxCap = double.tryParse(vData['maxOthersAmount']?.toString() ?? '0') ?? 0.0;
+            maxCap =
+                double.tryParse(vendorData['maxOthersAmount']?.toString() ?? '0') ??
+                0.0;
           }
         }
 
-        if (vendorDataResponse != null && vendorDataResponse['data'] != null) {
-          final vendorData = vendorDataResponse['data'];
+        final String vType = widget.vehicletype.toLowerCase();
+        final List<Exitcharge> offlineCharges = [];
 
-          final String vType = widget.vehicletype.toLowerCase();
-          final List<Exitcharge> offlineCharges = [];
+        String resolvedCategory = 'car';
+        if (vType.contains('bike') ||
+            vType.contains('2') ||
+            vType.contains('two')) {
+          resolvedCategory = 'bike';
+        } else if (vType.contains('other') ||
+            vType.contains('3') ||
+            vType.contains('three')) {
+          resolvedCategory = 'others';
+        } else {
+          resolvedCategory = 'car';
+        }
 
-          // Try to load from getchargesdata cache first
-          if (chargesDataResponse != null &&
-              chargesDataResponse['vendor'] != null &&
-              chargesDataResponse['vendor']['charges'] != null) {
-            final List<dynamic> rawCharges =
-                chargesDataResponse['vendor']['charges'];
-            for (var charge in rawCharges) {
-              if (charge['type'] != null && charge['amount'] != null) {
-                String chargeId =
-                    (charge['chargeid']?.toString() ?? '').toUpperCase();
-                bool isCarCharge =
-                    (chargeId == 'A' ||
-                        chargeId == 'B' ||
-                        chargeId == 'C' ||
-                        chargeId == 'D');
-                bool isBikeCharge =
-                    (chargeId == 'E' ||
-                        chargeId == 'F' ||
-                        chargeId == 'G' ||
-                        chargeId == 'H');
-                bool isOtherCharge =
-                    (chargeId == 'I' ||
-                        chargeId == 'J' ||
-                        chargeId == 'K' ||
-                        chargeId == 'L');
+        // 1. Load initialParkingCharges passed directly from vendordash
+        if (widget.initialParkingCharges != null && widget.initialParkingCharges!.isNotEmpty) {
+          offlineCharges.addAll(_convertInitialCharges(widget.initialParkingCharges));
+        }
 
-                if ((vType == 'car' && isCarCharge) ||
-                    (vType == 'bike' && isBikeCharge) ||
-                    (vType != 'car' && vType != 'bike' && isOtherCharge)) {
+        // 2. Try to load from getchargesdata cache
+        if (chargesDataResponse != null &&
+            chargesDataResponse['vendor'] != null &&
+            chargesDataResponse['vendor']['charges'] != null) {
+          final List<dynamic> rawCharges =
+              chargesDataResponse['vendor']['charges'];
+          for (var charge in rawCharges) {
+            if (charge['type'] != null && charge['amount'] != null) {
+              String chargeId =
+                  (charge['chargeid']?.toString() ?? '').toUpperCase();
+              String category =
+                  (charge['category']?.toString() ?? '').toLowerCase();
+
+              bool isCarCharge =
+                  (chargeId == 'A' ||
+                      chargeId == 'B' ||
+                      chargeId == 'C' ||
+                      chargeId == 'D') ||
+                  category == 'car' ||
+                  category.contains('car');
+              bool isBikeCharge =
+                  (chargeId == 'E' ||
+                      chargeId == 'F' ||
+                      chargeId == 'G' ||
+                      chargeId == 'H') ||
+                  category == 'bike' ||
+                  category.contains('bike');
+              bool isOtherCharge =
+                  (chargeId == 'I' ||
+                      chargeId == 'J' ||
+                      chargeId == 'K' ||
+                      chargeId == 'L') ||
+                  category == 'others' ||
+                  category.contains('other');
+
+              if ((resolvedCategory == 'car' && isCarCharge) ||
+                  (resolvedCategory == 'bike' && isBikeCharge) ||
+                  (resolvedCategory == 'others' && isOtherCharge)) {
+                if (!offlineCharges.any((c) => c.type.trim().toLowerCase() == charge['type'].toString().trim().toLowerCase())) {
                   offlineCharges.add(
                     Exitcharge(
                       type: charge['type'].toString(),
@@ -316,137 +496,160 @@ class _ExitpageState extends State<Exitpage> {
               }
             }
           }
+        }
 
-          // Fallback to legacy structure if getchargesdata didn't yield anything
-          if (offlineCharges.isEmpty) {
-            if (vType == 'car') {
-              if (vendorData['cartemp'] != null &&
-                  vendorData['cartemp'].toString().isNotEmpty) {
-                offlineCharges.add(
-                  Exitcharge(
-                    type: '0 to 1 hour',
-                    amount:
-                        double.tryParse(vendorData['cartemp'].toString()) ??
-                        0.0,
-                    fullDayCharge: '',
-                  ),
-                );
-                offlineCharges.add(
-                  Exitcharge(
-                    type: 'Additional 1 hour',
-                    amount:
-                        double.tryParse(vendorData['cartemp'].toString()) ??
-                        0.0,
-                    fullDayCharge: '',
-                  ),
-                );
-              }
-            } else if (vType == 'bike') {
-              if (vendorData['biketemp'] != null &&
-                  vendorData['biketemp'].toString().isNotEmpty) {
-                offlineCharges.add(
-                  Exitcharge(
-                    type: '0 to 1 hour',
-                    amount:
-                        double.tryParse(vendorData['biketemp'].toString()) ??
-                        0.0,
-                    fullDayCharge: '',
-                  ),
-                );
-                offlineCharges.add(
-                  Exitcharge(
-                    type: 'Additional 1 hour',
-                    amount:
-                        double.tryParse(vendorData['biketemp'].toString()) ??
-                        0.0,
-                    fullDayCharge: '',
-                  ),
-                );
-              }
-            } else {
-              if (vendorData['otherstemp'] != null &&
-                  vendorData['otherstemp'].toString().isNotEmpty) {
-                offlineCharges.add(
-                  Exitcharge(
-                    type: '0 to 1 hour',
-                    amount:
-                        double.tryParse(vendorData['otherstemp'].toString()) ??
-                        0.0,
-                    fullDayCharge: '',
-                  ),
-                );
-                offlineCharges.add(
-                  Exitcharge(
-                    type: 'Additional 1 hour',
-                    amount:
-                        double.tryParse(vendorData['otherstemp'].toString()) ??
-                        0.0,
-                    fullDayCharge: '',
-                  ),
-                );
-              }
-            }
+        // 3. Ensure initial charge exists in offlineCharges
+        if (!offlineCharges.any(
+          (c) => RegExp(r'0\s*(?:to|-)\s*\d+').hasMatch(c.type.toLowerCase()),
+        )) {
+          final localInit = LocalDbService.getLocalInitialCharge(
+            vendorId: widget.vendorid,
+            category: resolvedCategory,
+          );
+          if (localInit != null && localInit['amount'] != null) {
+            offlineCharges.add(
+              Exitcharge(
+                type: localInit['type']?.toString() ?? '0 to 1 hour',
+                amount: (localInit['amount'] as num?)?.toDouble() ?? 0.0,
+                fullDayCharge: '',
+              ),
+            );
           }
+        }
 
-          final bd = Bookingdata(
-            id: widget.bookingid,
-            parkeddate: widget.parkingdate,
-            parkedtime: widget.parkingtime,
-            invoiceid: '',
-            sts: widget.sts,
-            bookType: widget.bookType,
-            bookingtype: widget.bookType,
-            amount: (widget.amount ?? '').isNotEmpty ? widget.amount! : '0',
-            Amount: (widget.amount ?? '').isNotEmpty ? widget.amount! : '0',
-            totalamout: '',
-            status: 'PARKED',
-            payableDuration: Duration.zero,
-            vehicletype: widget.vehicletype,
-            vehicleNumber: widget.vehiclenumber,
-            username: widget.username,
-            mobilenumber: widget.phoneno,
-            Cartype: widget.cartype,
-            Vendorid: widget.vendorid,
-            parkingTime: widget.parkingtime,
-            parkingDate: widget.parkingdate,
-            bookingDate: '',
-            bookingTime: '',
-            Hour: '',
-            Approvedate: '',
-            Approvedtime: '',
-            otp: widget.otp,
-            userid: widget.userid,
-            vendorname: vendorData['vendorName']?.toString() ?? '',
-            subscriptiontype: '',
-            subscriptionenddate: '',
-            invoice: '',
-            exitvehicledate: '',
-            exitvehicletime: '',
-            isValet: widget.isValet,
-            valetCharge: widget.valetCharge,
+        // 4. Ensure additional charge exists in offlineCharges
+        if (!offlineCharges.any(
+          (c) => c.type.toLowerCase().contains('additional'),
+        )) {
+          final localAdd = LocalDbService.getLocalAdditionalCharge(
+            vendorId: widget.vendorid,
+            category: resolvedCategory,
+          );
+          if (localAdd != null && localAdd['amount'] != null) {
+            offlineCharges.add(
+              Exitcharge(
+                type: localAdd['type']?.toString() ?? 'Additional 1 hour',
+                amount: (localAdd['amount'] as num?)?.toDouble() ?? 0.0,
+                fullDayCharge: '',
+              ),
+            );
+          }
+        }
+
+        // 5. Fallback to legacy vendorData fields if still empty
+        if (offlineCharges.isEmpty && vendorData != null) {
+          final localInit = LocalDbService.getLocalInitialCharge(
+            vendorId: widget.vendorid,
+            category: resolvedCategory,
+          );
+          final localAdd = LocalDbService.getLocalAdditionalCharge(
+            vendorId: widget.vendorid,
+            category: resolvedCategory,
           );
 
-          if (mounted) {
-            setState(() {
-              gstPercentage = 0.0;
-              handlingFee = 0.0;
-              parkingCharges = offlineCharges;
-              fullDayChargeType = 'Full Day';
-              bookingDataNotifier.value = [bd];
-              _vendorName = vendorData['vendorName']?.toString();
-              _vendorUpiId = vendorData['upiId']?.toString();
-              isLoading = false;
-            });
-            if (_payableTimer == null || !_payableTimer!.isActive) {
-              _payableTimer = Timer.periodic(const Duration(seconds: 1), (
-                timer,
-              ) {
-                if (mounted) updatePayableTimes();
-              });
-            }
-            updatePayableTimes();
-            return;
+          double initAmount = 0.0;
+          double addAmount = 0.0;
+          String addType = 'Additional 1 hour';
+
+          if (resolvedCategory == 'car') {
+            initAmount =
+                double.tryParse(vendorData['cartemp']?.toString() ?? '0') ??
+                0.0;
+            addAmount = initAmount;
+          } else if (resolvedCategory == 'bike') {
+            initAmount =
+                double.tryParse(vendorData['biketemp']?.toString() ?? '0') ??
+                0.0;
+            addAmount = initAmount;
+          } else {
+            initAmount =
+                double.tryParse(
+                  vendorData['otherstemp']?.toString() ?? '0',
+                ) ??
+                0.0;
+            addAmount = initAmount;
           }
+
+          if (localInit != null && localInit['amount'] != null) {
+            initAmount = (localInit['amount'] as num).toDouble();
+          }
+          if (localAdd != null && localAdd['amount'] != null) {
+            addAmount = (localAdd['amount'] as num).toDouble();
+            addType = localAdd['type']?.toString() ?? 'Additional 1 hour';
+          }
+
+          offlineCharges.add(
+            Exitcharge(
+              type: '0 to 1 hour',
+              amount: initAmount,
+              fullDayCharge: '',
+            ),
+          );
+          if (addAmount > 0) {
+            offlineCharges.add(
+              Exitcharge(type: addType, amount: addAmount, fullDayCharge: ''),
+            );
+          }
+        }
+
+        final bd = Bookingdata(
+          id: widget.bookingid,
+          parkeddate: widget.parkingdate,
+          parkedtime: widget.parkingtime,
+          invoiceid: '',
+          sts: widget.sts,
+          bookType: widget.bookType,
+          bookingtype: widget.bookType,
+          amount: (widget.amount ?? '').isNotEmpty ? widget.amount! : '0',
+          Amount: (widget.amount ?? '').isNotEmpty ? widget.amount! : '0',
+          totalamout: '',
+          status: 'PARKED',
+          payableDuration: Duration.zero,
+          vehicletype: widget.vehicletype,
+          vehicleNumber: widget.vehiclenumber,
+          username: widget.username,
+          mobilenumber: widget.phoneno,
+          Cartype: widget.cartype,
+          Vendorid: widget.vendorid,
+          parkingTime: widget.parkingtime,
+          parkingDate: widget.parkingdate,
+          bookingDate: '',
+          bookingTime: '',
+          Hour: '',
+          Approvedate: '',
+          Approvedtime: '',
+          otp: widget.otp,
+          userid: widget.userid,
+          vendorname: vendorData != null ? (vendorData['vendorName']?.toString() ?? '') : (GlobalVendorDashCache.vendor?.vendorName ?? ''),
+          subscriptiontype: '',
+          subscriptionenddate: '',
+          invoice: '',
+          exitvehicledate: '',
+          exitvehicletime: '',
+          isValet: widget.isValet,
+          valetCharge: widget.valetCharge,
+        );
+
+        if (mounted) {
+          setState(() {
+            gstPercentage = 0.0;
+            handlingFee = 0.0;
+            parkingCharges = offlineCharges;
+            fullDayChargeType = 'Full Day';
+            bookingDataNotifier.value = [bd];
+            _vendorName = vendorData != null ? vendorData['vendorName']?.toString() : GlobalVendorDashCache.vendor?.vendorName;
+            _vendorUpiId = vendorData != null ? vendorData['upiId']?.toString() : null;
+            isLoading = false;
+          });
+          if (_payableTimer == null || !_payableTimer!.isActive) {
+            _payableTimer = Timer.periodic(const Duration(seconds: 1), (
+              timer,
+            ) {
+              if (mounted) updatePayableTimes();
+            });
+          }
+          updatePayableTimes();
+          return;
         }
       } catch (e) {
         print("Offline charge fetch failed: $e");
@@ -578,8 +781,16 @@ class _ExitpageState extends State<Exitpage> {
             invoice: '',
             exitvehicledate: '',
             exitvehicletime: '',
-            isValet: data['isValet'] ?? false,
-            valetCharge: data['valetCharge']?.toString() ?? "0",
+            isValet:
+                (data['isValet'] == true ||
+                    data['isValet']?.toString().toLowerCase() == 'true') ||
+                widget.isValet,
+            valetCharge:
+                (data['valetCharge'] != null &&
+                        data['valetCharge'].toString() != '0' &&
+                        data['valetCharge'].toString().isNotEmpty)
+                    ? data['valetCharge'].toString()
+                    : widget.valetCharge,
           );
 
           setState(() {
@@ -614,8 +825,16 @@ class _ExitpageState extends State<Exitpage> {
           'bookType': data['bookType']?.toString() ?? widget.bookType,
           'amount': data['amount']?.toString() ?? '0',
           'vehicleCharges': (data['vehicleCharges'] as List?) ?? [],
-          'isValet': data['isValet'] ?? false,
-          'valetCharge': data['valetCharge']?.toString() ?? "0",
+          'isValet':
+              (data['isValet'] == true ||
+                  data['isValet']?.toString().toLowerCase() == 'true') ||
+              widget.isValet,
+          'valetCharge':
+              (data['valetCharge'] != null &&
+                      data['valetCharge'].toString() != '0' &&
+                      data['valetCharge'].toString().isNotEmpty)
+                  ? data['valetCharge'].toString()
+                  : widget.valetCharge,
         };
       }
     }
@@ -687,12 +906,17 @@ class _ExitpageState extends State<Exitpage> {
       return amt;
     }
 
-    String bookingTypeLower = bookingType.toLowerCase();
+    final String bookingTypeLower = bookingType.toLowerCase().trim();
+    final bool isHourlyLike = bookingTypeLower == 'hourly' ||
+        bookingTypeLower.contains('hourly') ||
+        bookingTypeLower.contains('instant') ||
+        _isInstant();
 
-    if (bookingTypeLower == 'hourly') {
+    if (isHourlyLike) {
       double rawAmt = calculateHourly(
         parkingCharges.map((e) => e.toJson()).toList(),
         duration,
+        bookingBaseAmount: bookingBaseAmount,
       );
       if (maxCap > 0 && rawAmt > maxCap && _isInstant()) {
         return maxCap;
@@ -819,8 +1043,9 @@ class _ExitpageState extends State<Exitpage> {
 
   double calculateHourly(
     List<Map<String, dynamic>> charges,
-    Duration duration,
-  ) {
+    Duration duration, {
+    String? bookingBaseAmount,
+  }) {
     int totalHours = duration.inHours;
     if (duration.inMinutes % 60 > 0)
       totalHours += 1; // Round up to the next hour if there are any minutes
@@ -828,24 +1053,14 @@ class _ExitpageState extends State<Exitpage> {
 
     print("Total Hours for Calculation: $totalHours");
 
-    // List of possible initial charge types
-    final initialChargeTypes = [
-      '0 to 1 hour',
-      '0 to 2 hours',
-      '0 to 3 hours',
-      '0 to 4 hours',
-    ];
-
     // Find the smallest initial charge available
     Map<String, dynamic>? initialCharge;
-    int minInitialHours = 5; // Higher than max initial hours (4)
+    int minInitialHours = 999;
     for (var charge in charges) {
-      String chargeType = charge['type'].toString();
-      if (initialChargeTypes.contains(chargeType)) {
-        // Extract the second number (e.g., '1' from '0 to 1 hour')
-        int hours = int.parse(
-          RegExp(r'0 to (\d+)').firstMatch(chargeType)!.group(1)!,
-        );
+      String chargeType = (charge['type'] ?? '').toString().toLowerCase();
+      final match = RegExp(r'0\s*(?:to|-)\s*(\d+)').firstMatch(chargeType);
+      if (match != null) {
+        int hours = int.tryParse(match.group(1)!) ?? 1;
         if (hours < minInitialHours) {
           minInitialHours = hours;
           initialCharge = charge;
@@ -853,66 +1068,112 @@ class _ExitpageState extends State<Exitpage> {
       }
     }
 
-    // If no initial charge is found, default to 0.0
-    initialCharge ??= {'amount': 0.0, 'type': '0 to 1 hour'};
+    // If no initial charge is found in list, try LocalDbService
+    if (initialCharge == null) {
+      final localInit = LocalDbService.getLocalInitialCharge(
+        vendorId: widget.vendorid,
+        category: widget.vehicletype,
+      );
+      if (localInit != null && localInit['amount'] != null) {
+        initialCharge = {
+          'type': localInit['type'] ?? '0 to 1 hour',
+          'amount': localInit['amount'],
+        };
+        minInitialHours = (localInit['initialHours'] as num?)?.toInt() ?? 1;
+      }
+    }
+
+    // Determine baseAmount
+    double baseAmount = 0.0;
+    if (initialCharge != null) {
+      baseAmount = double.tryParse(initialCharge['amount'].toString()) ?? 0.0;
+    }
+    if (baseAmount <= 0.0 && bookingBaseAmount != null && bookingBaseAmount.isNotEmpty) {
+      baseAmount = double.tryParse(bookingBaseAmount.trim()) ?? 0.0;
+    }
+    if (baseAmount <= 0.0 && (widget.amount ?? '').isNotEmpty) {
+      baseAmount = double.tryParse(widget.amount!.trim()) ?? 0.0;
+    }
+
+    // Default fallback if still null
+    initialCharge ??= {'amount': baseAmount, 'type': '0 to 1 hour'};
     print(
-      "Selected Initial Charge: ${initialCharge['type']} - Amount: ${initialCharge['amount']}",
+      "Selected Initial Charge: ${initialCharge['type']} - Amount: $baseAmount",
     );
 
-    // Parse initial hours correctly
-    int initialHours = int.parse(
-      RegExp(r'0 to (\d+)').firstMatch(initialCharge['type'])!.group(1)!,
-    );
+    int initialHours = 1;
+    final initMatch = RegExp(
+      r'0\s*(?:to|-)\s*(\d+)',
+    ).firstMatch(initialCharge['type'].toString().toLowerCase());
+    if (initMatch != null) {
+      initialHours = int.tryParse(initMatch.group(1)!) ?? 1;
+    }
     print("Initial Hours: $initialHours");
 
     // If total hours are within the initial period, return only the initial charge
     if (totalHours <= initialHours) {
-      totalAmount = double.tryParse(initialCharge['amount'].toString()) ?? 0.0;
       print(
-        "Duration within initial period, Total Amount Payable (Hourly): $totalAmount",
+        "Duration within initial period, Total Amount Payable (Hourly): $baseAmount",
       );
-      return totalAmount;
+      return baseAmount;
     }
 
-    // Add initial charge amount
-    totalAmount += double.tryParse(initialCharge['amount'].toString()) ?? 0.0;
+    totalAmount += baseAmount;
     int remainingHours = totalHours - initialHours;
-
     print("Remaining Hours: $remainingHours");
 
     // Handle additional hours
     if (remainingHours > 0) {
-      // List of possible additional charge types
-      final additionalChargeTypes = [
-        'Additional 1 hour',
-        'Additional 2 hours',
-        'Additional 3 hours',
-        'Additional 4 hours',
-      ];
+      Map<String, dynamic>? additionalCharge;
+      for (var charge in charges) {
+        String cType = (charge['type'] ?? '').toString().toLowerCase();
+        if (cType.contains('additional') && !cType.contains('valet')) {
+          additionalCharge = charge;
+          break;
+        }
+      }
 
-      // Find the additional charge type
-      var additionalCharge = charges.firstWhere(
-        (charge) => additionalChargeTypes.contains(charge['type']),
-        orElse: () => {'amount': 0.0, 'type': 'Additional 1 hour'},
-      );
+      double additionalRate = 0.0;
+      int blockHours = 1;
 
-      print(
-        "Selected Additional Charge: ${additionalCharge['type']} - Amount: ${additionalCharge['amount']}",
-      );
+      if (additionalCharge != null) {
+        additionalRate =
+            double.tryParse(additionalCharge['amount']?.toString() ?? '0') ??
+            0.0;
+        final match = RegExp(
+          r'additional\s*(\d+)',
+          caseSensitive: false,
+        ).firstMatch(additionalCharge['type']?.toString() ?? '');
+        if (match != null) {
+          blockHours = int.tryParse(match.group(1)!) ?? 1;
+        }
+      }
 
-      int blockHours = int.parse(
-        RegExp(
-          r'Additional (\d+)',
-        ).firstMatch(additionalCharge['type'])!.group(1)!,
-      );
-      int blocks =
-          (remainingHours / blockHours).ceil(); // Round up to the next block
-      double additionalAmount =
-          blocks *
-          (double.tryParse(additionalCharge['amount'].toString()) ?? 0.0);
+      // If missing or 0 rate, load from LocalDbService!
+      if (additionalRate <= 0.0) {
+        final localAdd = LocalDbService.getLocalAdditionalCharge(
+          vendorId: widget.vendorid,
+          category: widget.vehicletype,
+        );
+        if (localAdd != null && localAdd['amount'] != null) {
+          additionalRate = (localAdd['amount'] as num?)?.toDouble() ?? 0.0;
+          blockHours = (localAdd['blockHours'] as num?)?.toInt() ?? 1;
+          print(
+            "Loaded additional charge from LocalDbService: rate=$additionalRate, blockHours=$blockHours",
+          );
+        }
+      }
 
-      totalAmount += additionalAmount;
-      print("Additional Blocks: $blocks, Additional Amount: $additionalAmount");
+      if (blockHours <= 0) blockHours = 1;
+
+      if (additionalRate > 0.0) {
+        int blocks = (remainingHours / blockHours).ceil();
+        double additionalAmount = blocks * additionalRate;
+        totalAmount += additionalAmount;
+        print(
+          "Additional Blocks: $blocks, Block Hours: $blockHours, Additional Rate: $additionalRate, Additional Amount: $additionalAmount",
+        );
+      }
     }
 
     print("Total Amount Payable (Hourly): $totalAmount");
@@ -1065,10 +1326,21 @@ class _ExitpageState extends State<Exitpage> {
       // Hourly charges
       if (charges['cartemp'] != null &&
           charges['cartemp'].toString().isNotEmpty) {
+        final localInit = LocalDbService.getLocalInitialCharge(
+          vendorId: widget.vendorid,
+          category: 'Car',
+        );
+        final localAdd = LocalDbService.getLocalAdditionalCharge(
+          vendorId: widget.vendorid,
+          category: 'Car',
+        );
+
         exitcharges.add(
           Exitcharge(
-            type: '0 to 1 hour',
-            amount: double.tryParse(charges['cartemp'].toString()) ?? 0.0,
+            type: localInit?['type']?.toString() ?? '0 to 1 hour',
+            amount:
+                (localInit?['amount'] as num?)?.toDouble() ??
+                (double.tryParse(charges['cartemp'].toString()) ?? 0.0),
             fullDayCharge: '',
           ),
         );
@@ -1076,8 +1348,10 @@ class _ExitpageState extends State<Exitpage> {
         // Additional hour charge
         exitcharges.add(
           Exitcharge(
-            type: 'Additional 1 hour',
-            amount: double.tryParse(charges['cartemp'].toString()) ?? 0.0,
+            type: localAdd?['type']?.toString() ?? 'Additional 1 hour',
+            amount:
+                (localAdd?['amount'] as num?)?.toDouble() ??
+                (double.tryParse(charges['cartemp'].toString()) ?? 0.0),
             fullDayCharge: '',
           ),
         );
@@ -1098,18 +1372,31 @@ class _ExitpageState extends State<Exitpage> {
     } else if (vehicleTypeLower == 'bike') {
       if (charges['biketemp'] != null &&
           charges['biketemp'].toString().isNotEmpty) {
+        final localInit = LocalDbService.getLocalInitialCharge(
+          vendorId: widget.vendorid,
+          category: 'Bike',
+        );
+        final localAdd = LocalDbService.getLocalAdditionalCharge(
+          vendorId: widget.vendorid,
+          category: 'Bike',
+        );
+
         exitcharges.add(
           Exitcharge(
-            type: '0 to 1 hour',
-            amount: double.tryParse(charges['biketemp'].toString()) ?? 0.0,
+            type: localInit?['type']?.toString() ?? '0 to 1 hour',
+            amount:
+                (localInit?['amount'] as num?)?.toDouble() ??
+                (double.tryParse(charges['biketemp'].toString()) ?? 0.0),
             fullDayCharge: '',
           ),
         );
 
         exitcharges.add(
           Exitcharge(
-            type: 'Additional 1 hour',
-            amount: double.tryParse(charges['biketemp'].toString()) ?? 0.0,
+            type: localAdd?['type']?.toString() ?? 'Additional 1 hour',
+            amount:
+                (localAdd?['amount'] as num?)?.toDouble() ??
+                (double.tryParse(charges['biketemp'].toString()) ?? 0.0),
             fullDayCharge: '',
           ),
         );
@@ -1130,18 +1417,31 @@ class _ExitpageState extends State<Exitpage> {
       // Others
       if (charges['otherstemp'] != null &&
           charges['otherstemp'].toString().isNotEmpty) {
+        final localInit = LocalDbService.getLocalInitialCharge(
+          vendorId: widget.vendorid,
+          category: 'Others',
+        );
+        final localAdd = LocalDbService.getLocalAdditionalCharge(
+          vendorId: widget.vendorid,
+          category: 'Others',
+        );
+
         exitcharges.add(
           Exitcharge(
-            type: '0 to 1 hour',
-            amount: double.tryParse(charges['otherstemp'].toString()) ?? 0.0,
+            type: localInit?['type']?.toString() ?? '0 to 1 hour',
+            amount:
+                (localInit?['amount'] as num?)?.toDouble() ??
+                (double.tryParse(charges['otherstemp'].toString()) ?? 0.0),
             fullDayCharge: '',
           ),
         );
 
         exitcharges.add(
           Exitcharge(
-            type: 'Additional 1 hour',
-            amount: double.tryParse(charges['otherstemp'].toString()) ?? 0.0,
+            type: localAdd?['type']?.toString() ?? 'Additional 1 hour',
+            amount:
+                (localAdd?['amount'] as num?)?.toDouble() ??
+                (double.tryParse(charges['otherstemp'].toString()) ?? 0.0),
             fullDayCharge: '',
           ),
         );
@@ -1220,13 +1520,97 @@ class _ExitpageState extends State<Exitpage> {
     return totalAmount;
   }
 
+  void _handleExitAction({required bool shouldPrint}) async {
+    if (_isExiting) return;
+    // Strictly block exit when offline and notify the operator
+    if (!await OfflineAlertHelper.checkOnlineAndNotify(
+      context,
+      actionName: 'exit vehicle and complete parking',
+    )) {
+      return;
+    }
+    final booking = bookingDataNotifier.value.firstWhere(
+      (b) => b.id == widget.bookingid,
+      orElse:
+          () =>
+              bookingDataNotifier.value.isNotEmpty
+                  ? bookingDataNotifier.value.first
+                  : Bookingdata(
+                    subscriptionenddate: " ",
+                    bookingtype: "",
+                    vendorname: "",
+                    username: '',
+                    mobilenumber: '',
+                    id: '',
+                    vehicleNumber: '',
+                    bookingDate: '',
+                    bookingTime: '',
+                    status: '',
+                    vehicletype: '',
+                    Cartype: '',
+                    Amount: '',
+                    Hour: '',
+                    Vendorid: '',
+                    sts: '',
+                    payableDuration: Duration.zero,
+                    subscriptiontype: '',
+                    parkingTime: '',
+                    parkingDate: '',
+                    Approvedate: '',
+                    Approvedtime: '',
+                    parkeddate: '',
+                    parkedtime: '',
+                    bookType: '',
+                    otp: '',
+                    userid: '',
+                    invoice: '',
+                    totalamout: '',
+                    amount: '',
+                    invoiceid: '',
+                    exitvehicledate: '',
+                    exitvehicletime: '',
+                  ),
+    );
+
+    final String effectiveBookingId =
+        booking.id.isNotEmpty ? booking.id : widget.bookingid;
+
+    if (effectiveBookingId.isNotEmpty) {
+      double currentPayable = _calculateEffectiveTotal(booking);
+      if (currentPayable <= 0 &&
+          widget.amount != null &&
+          widget.amount!.isNotEmpty) {
+        currentPayable = double.tryParse(widget.amount!) ?? 0.0;
+      }
+      int hours = booking.payableDuration.inHours;
+      int minutes = booking.payableDuration.inMinutes % 60;
+      int seconds = booking.payableDuration.inSeconds % 60;
+
+      String formattedDuration =
+          '${hours.toString().padLeft(2, '0')}:${minutes.toString().padLeft(2, '0')}:${seconds.toString().padLeft(2, '0')}';
+
+      updateExitData(
+        effectiveBookingId,
+        booking.payableDuration,
+        formattedDuration,
+        currentPayable,
+        shouldPrint: shouldPrint,
+      );
+    }
+  }
+
   Future<void> updateExitData(
     String bookingId,
     Duration totalDuration,
     String formattedDuration,
-    double payableAmount,
-  ) async {
+    double payableAmount, {
+    bool shouldPrint = true,
+  }) async {
     final url = Uri.parse('${ApiConfig.baseUrl}vendor/exitvehicle/$bookingId');
+
+    setState(() {
+      _isExiting = true;
+    });
 
     try {
       // Don't round parking charge - use original value
@@ -1262,38 +1646,60 @@ class _ExitpageState extends State<Exitpage> {
           connectivityResult.isNotEmpty &&
           connectivityResult.first != ConnectivityResult.none;
 
-      http.Response response;
       if (!isOnline) {
-        requestBody['bookingId'] = bookingId;
-        await LocalDbService.addPendingAction({
-          'type': 'EXIT_BOOKING',
-          'payload': requestBody,
-        });
-        await LocalDbService.markBookingCompletedOffline(
-          bookingId,
-          amount: double.tryParse(
-            requestBody['totalamout']?.toString() ??
-                requestBody['amount']?.toString() ??
-                '0',
-          ),
-          paymentMode: _paymentMode,
-        );
-        GlobalRecentExits.exitedBookingIds.add(bookingId);
-        response = http.Response(
-          '{"message": "Offline: Vehicle exit saved locally"}',
-          200,
-        );
-      } else {
-        response = await http.put(
-          url,
-          headers: {'Content-Type': 'application/json'},
-          body: json.encode(requestBody),
-        );
+        setState(() => _isExiting = false);
+        if (mounted) {
+          await OfflineAlertHelper.checkOnlineAndNotify(
+            context,
+            actionName: 'exit vehicle and complete parking',
+          );
+        }
+        return;
+      }
+
+      http.Response response;
+      try {
+        response = await http
+            .put(
+              url,
+              headers: {'Content-Type': 'application/json'},
+              body: json.encode(requestBody),
+            )
+            .timeout(const Duration(seconds: 15));
+      } on SocketException {
+        setState(() => _isExiting = false);
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('Network error: Cannot exit vehicle while offline.'),
+              backgroundColor: Colors.red,
+            ),
+          );
+        }
+        return;
+      } on TimeoutException {
+        setState(() => _isExiting = false);
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('Server timeout: Failed to complete exit. Connect to internet.'),
+              backgroundColor: Colors.red,
+            ),
+          );
+        }
+        return;
       }
 
       if (response.statusCode == 200) {
         print('Booking updated successfully');
         GlobalRecentExits.exitedBookingIds.add(bookingId);
+
+        // Trigger Matrix COSEC / Bluetooth relay barrier to open & auto-close
+        BarrierService().openBarrier(context: context);
+        BluetoothRelayService().triggerOpenGate(
+          context: context,
+          showToast: true,
+        );
 
         final now = DateTime.now();
         final exitDate = DateFormat('dd-MM-yyyy').format(now);
@@ -1307,12 +1713,19 @@ class _ExitpageState extends State<Exitpage> {
                 ? (bookingDataNotifier.value.first.invoiceid ?? '')
                 : '';
 
-        if (mounted) {
+        final booking = bookingDataNotifier.value.firstWhere(
+          (b) => b.id == bookingId,
+          orElse: () => bookingDataNotifier.value.first,
+        );
+        final double valetAmt = _getEffectiveValetAmount(booking);
+
+        if (shouldPrint && mounted) {
           await BookingTicketDialog.show(
             context: context,
             vendorName: _vendorName ?? '',
             bookingId: bookingId,
-            invoiceId: effectiveInvoiceId.isNotEmpty ? effectiveInvoiceId : null,
+            invoiceId:
+                effectiveInvoiceId.isNotEmpty ? effectiveInvoiceId : null,
             vehicleType: widget.vehicletype,
             vehicleNumber: widget.vehiclenumber,
             parkingDate: widget.parkingdate,
@@ -1321,13 +1734,21 @@ class _ExitpageState extends State<Exitpage> {
             personName: widget.username,
             mobileNumber: widget.phoneno,
             receiptSts: widget.sts,
-            appliedValetAmount: 0.0, // effectiveAmount already includes valet
+            appliedValetAmount: valetAmt,
             instantParkingReceipt: _isInstant(),
             vendorId: widget.vendorid,
             bookType: widget.bookType,
             isPrintAndExit: true,
             exitDate: exitDate,
             exitTime: exitTime,
+          );
+        } else if (!shouldPrint && mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('Vehicle exited successfully!'),
+              backgroundColor: Colors.green,
+              duration: Duration(seconds: 2),
+            ),
           );
         }
 
@@ -1370,6 +1791,20 @@ class _ExitpageState extends State<Exitpage> {
       }
     } catch (e) {
       print('Error updating booking: $e');
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Exit failed: $e'),
+            backgroundColor: Colors.redAccent,
+          ),
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isExiting = false;
+        });
+      }
     }
   }
 
@@ -1898,100 +2333,93 @@ class _ExitpageState extends State<Exitpage> {
                   const SizedBox(height: 5),
                   // const Divider(),
                   // Replace the GST, Handling Fee, and Total Amount sections with this
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Text(
-                        "Parking Charges:",
-                        style: GoogleFonts.poppins(
-                          fontSize: 12 * textScaleFactor,
-                          color: Colors.black,
-                        ),
-                      ),
-                      ValueListenableBuilder<List<Bookingdata>>(
-                        valueListenable: bookingDataNotifier,
-                        builder: (context, bookingData, child) {
-                          final booking = bookingData.firstWhere(
-                            (booking) => booking.id == widget.bookingid,
-                            orElse:
-                                () => Bookingdata(
-                                  bookingtype: "",
-                                  vendorname: "",
-                                  username: '',
-                                  mobilenumber: '',
-                                  id: '',
-                                  vehicleNumber: '',
-                                  bookingDate: '',
-                                  bookingTime: '',
-                                  status: '',
-                                  vehicletype: '',
-                                  Cartype: '',
-                                  Amount: '',
-                                  Hour: '',
-                                  Vendorid: '',
-                                  sts: '',
-                                  payableDuration: Duration.zero,
-                                  subscriptiontype: '',
-                                  parkingTime: '',
-                                  parkingDate: '',
-                                  Approvedate: '',
-                                  Approvedtime: '',
-                                  parkeddate: '',
-                                  parkedtime: '',
-                                  bookType: '',
-                                  otp: '',
-                                  userid: '',
-                                  subscriptionenddate: '',
-                                  invoice: '',
-                                  totalamout: '',
-                                  amount: '',
-                                  invoiceid: '',
-                                  exitvehicledate: '',
-                                  exitvehicletime: '',
-                                ),
-                          );
+                  ValueListenableBuilder<List<Bookingdata>>(
+                    valueListenable: bookingDataNotifier,
+                    builder: (context, bookingData, child) {
+                      final booking = bookingData.firstWhere(
+                        (booking) => booking.id == widget.bookingid,
+                        orElse:
+                            () => Bookingdata(
+                              bookingtype: "",
+                              vendorname: "",
+                              username: '',
+                              mobilenumber: '',
+                              id: '',
+                              vehicleNumber: '',
+                              bookingDate: '',
+                              bookingTime: '',
+                              status: '',
+                              vehicletype: '',
+                              Cartype: '',
+                              Amount: '',
+                              Hour: '',
+                              Vendorid: '',
+                              sts: '',
+                              payableDuration: Duration.zero,
+                              subscriptiontype: '',
+                              parkingTime: '',
+                              parkingDate: '',
+                              Approvedate: '',
+                              Approvedtime: '',
+                              parkeddate: '',
+                              parkedtime: '',
+                              bookType: '',
+                              otp: '',
+                              userid: '',
+                              subscriptionenddate: '',
+                              invoice: '',
+                              totalamout: '',
+                              amount: '',
+                              invoiceid: '',
+                              exitvehicledate: '',
+                              exitvehicletime: '',
+                            ),
+                      );
 
-                          if (booking.id.isEmpty) {
-                            return Text(
+                      if (booking.id.isEmpty) {
+                        return Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            Text(
+                              "Parking Charges:",
+                              style: GoogleFonts.poppins(
+                                fontSize: 12 * textScaleFactor,
+                                color: Colors.black,
+                              ),
+                            ),
+                            Text(
                               "Calculating...",
                               style: GoogleFonts.poppins(
                                 fontSize: 12 * textScaleFactor,
                                 color: Colors.black,
-                                // fontWeight: FontWeight.bold,
                               ),
-                            );
-                          }
+                            ),
+                          ],
+                        );
+                      }
 
-                          double payableAmount = calculatePayableAmount(
-                            booking.payableDuration,
-                            booking.bookType,
-                            booking.parkeddate,
-                            booking.parkedtime,
-                            sts: booking.sts,
-                            bookingBaseAmount: booking.amount,
-                          );
+                      double totalPayable = _calculateEffectiveTotal(booking);
 
-                          if (booking.isValet &&
-                              booking.vehicletype.toLowerCase() == 'car') {
-                            double valetAmt =
-                                double.tryParse(booking.valetCharge) ?? 0.0;
-                            payableAmount += valetAmt;
-                            if (maxCap > 0 && payableAmount > maxCap && _isInstant()) {
-                              payableAmount = maxCap;
-                            }
-                          }
-
-                          return Text(
-                            "₹${payableAmount.toStringAsFixed(2)}",
+                      return Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Text(
+                            "Parking Charges:",
                             style: GoogleFonts.poppins(
                               fontSize: 12 * textScaleFactor,
                               color: Colors.black,
-                              // fontWeight: FontWeight.bold,/
                             ),
-                          );
-                        },
-                      ),
-                    ],
+                          ),
+                          Text(
+                            "₹${totalPayable.toStringAsFixed(2)}",
+                            style: GoogleFonts.poppins(
+                              fontSize: 12 * textScaleFactor,
+                              color: Colors.black,
+                            ),
+                          ),
+                        ],
+                      );
+                    },
                   ),
                   const SizedBox(height: 4),
 
@@ -2166,24 +2594,14 @@ class _ExitpageState extends State<Exitpage> {
                             if (booking.id.isEmpty)
                               return const Text("Calculating...");
 
-                            double payableAmount = calculatePayableAmount(
-                              booking.payableDuration,
-                              booking.bookType,
-                              booking.parkeddate,
-                              booking.parkedtime,
-                              sts: booking.sts,
-                              bookingBaseAmount: booking.amount,
+                            double effectiveTotal = _calculateEffectiveTotal(
+                              booking,
                             );
                             double total = calculateTotalWithTaxes(
-                              payableAmount,
+                              effectiveTotal,
                             );
-                            if (booking.isValet &&
-                                booking.vehicletype.toLowerCase() == 'car') {
-                              total +=
-                                  double.tryParse(booking.valetCharge) ?? 0.0;
-                              if (maxCap > 0 && total > maxCap && _isInstant()) {
-                                total = maxCap;
-                              }
+                            if (maxCap > 0 && total > maxCap && _isInstant()) {
+                              total = maxCap;
                             }
 
                             return Column(
@@ -2321,26 +2739,13 @@ class _ExitpageState extends State<Exitpage> {
                           if (booking.id.isEmpty)
                             return const SizedBox.shrink();
 
-                          double payableAmount = calculatePayableAmount(
-                            booking.payableDuration,
-                            booking.bookType,
-                            booking.parkeddate,
-                            booking.parkedtime,
-                            sts: booking.sts,
-                            bookingBaseAmount: booking.amount,
+                          double totalPayable = _calculateEffectiveTotal(
+                            booking,
                           );
                           double finalTotalForQr =
                               widget.userid.isNotEmpty
-                                  ? calculateTotalWithTaxes(payableAmount)
-                                  : payableAmount;
-                          if (booking.isValet &&
-                              booking.vehicletype.toLowerCase() == 'car') {
-                            finalTotalForQr +=
-                                double.tryParse(booking.valetCharge) ?? 0.0;
-                            if (maxCap > 0 && finalTotalForQr > maxCap && _isInstant()) {
-                              finalTotalForQr = maxCap;
-                            }
-                          }
+                                  ? calculateTotalWithTaxes(totalPayable)
+                                  : totalPayable;
 
                           return _buildInlineUpiQr(finalTotalForQr);
                         },
@@ -2348,120 +2753,145 @@ class _ExitpageState extends State<Exitpage> {
                   ],
                   SizedBox(height: screenHeight * 0.02),
 
-                  // In your build method, replace the Exit button section with:
+                  // Dual Action Buttons: Print & Exit and Exit
                   if (!isLoading) ...[
-                    Align(
-                      alignment: Alignment.bottomRight,
-                      child: SizedBox(
-                        height: screenHeight * 0.04,
-                        // width: screenWidth * 0.2,
-                        child: ElevatedButton(
-                          onPressed: () {
-                            final booking = bookingDataNotifier.value
-                                .firstWhere(
-                                  (booking) => booking.id == widget.bookingid,
-                                  orElse:
-                                      () => Bookingdata(
-                                        subscriptionenddate: " ",
-                                        bookingtype: "",
-                                        vendorname: "",
-                                        username: '',
-                                        mobilenumber: '',
-                                        id: '',
-                                        vehicleNumber: '',
-                                        bookingDate: '',
-                                        bookingTime: '',
-                                        status: '',
-                                        vehicletype: '',
-                                        Cartype: '',
-                                        Amount: '',
-                                        Hour: '',
-                                        Vendorid: '',
-                                        sts: '',
-                                        payableDuration: Duration.zero,
-                                        subscriptiontype: '',
-                                        parkingTime: '',
-                                        parkingDate: '',
-                                        Approvedate: '',
-                                        Approvedtime: '',
-                                        parkeddate: '',
-                                        parkedtime: '',
-                                        bookType: '',
-                                        otp: '',
-                                        userid: '',
-                                        invoice: '',
-                                        totalamout: '',
-                                        amount: '',
-                                        invoiceid: '',
-                                        exitvehicledate: '',
-                                        exitvehicletime: '',
-                                      ),
-                                );
-
-                            if (booking.id.isNotEmpty) {
-                              double payableAmount = calculatePayableAmount(
-                                booking.payableDuration,
-                                booking.bookType,
-                                booking.parkeddate,
-                                booking.parkedtime,
-                                sts: booking.sts,
-                                bookingBaseAmount: booking.amount,
-                              );
-                              if (booking.isValet &&
-                                  booking.vehicletype.toLowerCase() == 'car') {
-                                double valetAmt =
-                                    double.tryParse(booking.valetCharge) ?? 0.0;
-                                payableAmount += valetAmt;
-                                if (maxCap > 0 && payableAmount > maxCap && _isInstant()) {
-                                  payableAmount = maxCap;
-                                }
-                              }
-                              int hours = booking.payableDuration.inHours;
-                              int minutes =
-                                  booking.payableDuration.inMinutes % 60;
-                              int seconds =
-                                  booking.payableDuration.inSeconds % 60;
-
-                              String formattedDuration =
-                                  '${hours.toString().padLeft(2, '0')}:${minutes.toString().padLeft(2, '0')}:${seconds.toString().padLeft(2, '0')}';
-
-                              updateExitData(
-                                booking.id,
-                                booking.payableDuration,
-                                formattedDuration,
-                                payableAmount,
-                              );
-                            }
-                          },
-
-                          style: ElevatedButton.styleFrom(
-                            backgroundColor: ColorUtils.primarycolor(),
-                            foregroundColor: Colors.black,
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(5),
-                            ),
-                            padding: EdgeInsets.zero,
-                          ),
-                          child: Row(
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            crossAxisAlignment: CrossAxisAlignment.center,
-                            children: [
-                              Icon(
-                                Icons.exit_to_app,
-                                color: Colors.white,
-                                size: screenWidth * 0.05,
-                              ),
-                              SizedBox(width: screenWidth * 0.02),
-                              Text(
-                                'Exit Vehicle',
-                                style: GoogleFonts.poppins(
-                                  fontSize: 12 * textScaleFactor,
-                                  color: Colors.white,
+                    Padding(
+                      padding: EdgeInsets.symmetric(
+                        horizontal: screenWidth * 0.04,
+                      ),
+                      child: Row(
+                        children: [
+                          // 1. Print & Exit Button
+                          Expanded(
+                            child: SizedBox(
+                              height: screenHeight * 0.052,
+                              child: ElevatedButton(
+                                onPressed:
+                                    _isExiting
+                                        ? null
+                                        : () => _handleExitAction(
+                                          shouldPrint: true,
+                                        ),
+                                style: ElevatedButton.styleFrom(
+                                  backgroundColor: Colors.white,
+                                  foregroundColor: ColorUtils.primarycolor(),
+                                  side: BorderSide(
+                                    color: ColorUtils.primarycolor(),
+                                    width: 1.5,
+                                  ),
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(8),
+                                  ),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 8,
+                                  ),
+                                  elevation: 1,
                                 ),
+                                child:
+                                    _isExiting
+                                        ? SizedBox(
+                                          width: 18,
+                                          height: 18,
+                                          child: CircularProgressIndicator(
+                                            strokeWidth: 2,
+                                            valueColor:
+                                                AlwaysStoppedAnimation<Color>(
+                                                  ColorUtils.primarycolor(),
+                                                ),
+                                          ),
+                                        )
+                                        : Row(
+                                          mainAxisAlignment:
+                                              MainAxisAlignment.center,
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.center,
+                                          children: [
+                                            Icon(
+                                              Icons.print,
+                                              color: ColorUtils.primarycolor(),
+                                              size: screenWidth * 0.045,
+                                            ),
+                                            SizedBox(
+                                              width: screenWidth * 0.015,
+                                            ),
+                                            Text(
+                                              'Print & Exit',
+                                              style: GoogleFonts.poppins(
+                                                fontSize: 12 * textScaleFactor,
+                                                fontWeight: FontWeight.bold,
+                                                color:
+                                                    ColorUtils.primarycolor(),
+                                              ),
+                                            ),
+                                          ],
+                                        ),
                               ),
-                            ],
+                            ),
                           ),
-                        ),
+                          const SizedBox(width: 12),
+                          // 2. Exit Button
+                          Expanded(
+                            child: SizedBox(
+                              height: screenHeight * 0.052,
+                              child: ElevatedButton(
+                                onPressed:
+                                    _isExiting
+                                        ? null
+                                        : () => _handleExitAction(
+                                          shouldPrint: false,
+                                        ),
+                                style: ElevatedButton.styleFrom(
+                                  backgroundColor: ColorUtils.primarycolor(),
+                                  foregroundColor: Colors.white,
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(8),
+                                  ),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 8,
+                                  ),
+                                  elevation: 1,
+                                ),
+                                child:
+                                    _isExiting
+                                        ? const SizedBox(
+                                          width: 18,
+                                          height: 18,
+                                          child: CircularProgressIndicator(
+                                            strokeWidth: 2,
+                                            valueColor:
+                                                AlwaysStoppedAnimation<Color>(
+                                                  Colors.white,
+                                                ),
+                                          ),
+                                        )
+                                        : Row(
+                                          mainAxisAlignment:
+                                              MainAxisAlignment.center,
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.center,
+                                          children: [
+                                            Icon(
+                                              Icons.exit_to_app,
+                                              color: Colors.white,
+                                              size: screenWidth * 0.045,
+                                            ),
+                                            SizedBox(
+                                              width: screenWidth * 0.015,
+                                            ),
+                                            Text(
+                                              'Exit',
+                                              style: GoogleFonts.poppins(
+                                                fontSize: 12 * textScaleFactor,
+                                                fontWeight: FontWeight.bold,
+                                                color: Colors.white,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                   ],

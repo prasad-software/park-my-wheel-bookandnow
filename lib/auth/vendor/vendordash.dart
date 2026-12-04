@@ -20,13 +20,12 @@ import 'package:mywheels/auth/vendor/vendorcreatebooking.dart';
 import 'package:mywheels/auth/vendor/vendornotificationpage.dart';
 import 'package:mywheels/auth/vendor/vendorsearch.dart';
 import 'package:mywheels/auth/vendor/booking_ticket_dialog.dart';
-import 'package:mywheels/auth/vendor/gate_control_dialog.dart';
 import 'package:mywheels/auth/vendor/vendorsubscriptionapply.dart';
-import 'package:mywheels/services/usb_relay_service.dart';
 import 'package:mywheels/config/authconfig.dart';
 import 'package:mywheels/config/colorcode.dart';
 import 'dart:convert';
 import 'package:connectivity_plus/connectivity_plus.dart';
+import 'package:mywheels/utils/offline_alert_helper.dart';
 import 'package:mywheels/services/local_db_service.dart'; // For json.decode
 import 'package:http/http.dart' as http;
 import 'package:mywheels/pageloader.dart';
@@ -40,6 +39,10 @@ import 'package:tab_container/tab_container.dart';
 import 'package:qr/qr.dart';
 import 'package:image/image.dart' as img;
 import 'package:mywheels/services/pinelabs_print_helper.dart';
+import 'package:mywheels/services/bluetooth_relay_service.dart';
+import 'package:mywheels/services/barrier_service.dart';
+import 'package:mywheels/auth/vendor/barrier_settings_dialog.dart';
+import 'package:mywheels/auth/vendor/matrix_barrier_settings_dialog.dart';
 import 'package:mywheels/utils/vehicle_image_widget.dart';
 
 import '../../main.dart';
@@ -74,9 +77,21 @@ bool _isInstantBooking(Bookingdata b) {
   final sts = b.sts.trim().toLowerCase();
   final bType = b.bookType.trim().toLowerCase();
   if (b.subscriptiontype.trim().isNotEmpty) return false;
-  if (['subscription', 'weekly', '15day', 'monthly'].contains(sts)) return false;
+  if (['subscription', 'weekly', '15day', 'monthly'].contains(sts))
+    return false;
   if (RegExp(r'^\d+hr$', caseSensitive: false).hasMatch(sts)) return false;
-  if (['weekly', 'monthly', 'subscription', '12 hours', '24 hours', '48 hours', '72 hours', 'fullday', 'full day', 'pass'].contains(bType)) {
+  if ([
+    'weekly',
+    'monthly',
+    'subscription',
+    '12 hours',
+    '24 hours',
+    '48 hours',
+    '72 hours',
+    'fullday',
+    'full day',
+    'pass',
+  ].contains(bType)) {
     return false;
   }
   return true;
@@ -87,7 +102,18 @@ bool _isInstantBookingStrings(String? sts, String? bookType) {
   final b = (bookType ?? '').trim().toLowerCase();
   if (['subscription', 'weekly', '15day', 'monthly'].contains(s)) return false;
   if (RegExp(r'^\d+hr$', caseSensitive: false).hasMatch(s)) return false;
-  if (['weekly', 'monthly', 'subscription', '12 hours', '24 hours', '48 hours', '72 hours', 'fullday', 'full day', 'pass'].contains(b)) {
+  if ([
+    'weekly',
+    'monthly',
+    'subscription',
+    '12 hours',
+    '24 hours',
+    '48 hours',
+    '72 hours',
+    'fullday',
+    'full day',
+    'pass',
+  ].contains(b)) {
     return false;
   }
   return true;
@@ -134,6 +160,8 @@ class _HomeScreenState extends State<vendordashScreen>
       GlobalVendorDashCache.currentVendorId = widget.vendorid;
     }
     _requestNotificationPermission();
+    // Auto-connect persistent Bluetooth relay barrier link (keeps Blue LED ON)
+    BluetoothRelayService().autoConnect();
     _tabController = TabController(
       length: 3,
       initialIndex: widget.initialTabIndex ?? 0,
@@ -854,6 +882,12 @@ class _HomeScreenState extends State<vendordashScreen>
           setState(() {
             _vendor = Vendor.fromJson(data['data']);
             GlobalVendorDashCache.vendor = _vendor;
+            LocalDbService.saveVendorCaps(
+              vendorId: widget.vendorid,
+              maxBikeAmount: _vendor!.maxBikeAmount,
+              maxCarAmount: _vendor!.maxCarAmount,
+              maxOthersAmount: _vendor!.maxOthersAmount,
+            );
           });
         } else {
           throw Exception(data['message'] ?? 'Unknown error occurred');
@@ -990,48 +1024,100 @@ class _HomeScreenState extends State<vendordashScreen>
                             ),
                           ),
 
-                          // Spacer to push the action buttons to the far right
+                          // Spacer to push icons to the far right
                           const Spacer(),
-
-                          // Boom Barrier / Gate Control Button
+                          // Quick Open Barrier Button
                           GestureDetector(
-                            onTap: () {
-                              GateControlDialog.show(context);
-                            },
-                            onLongPress: () async {
-                              final res = await UsbRelayService.openGate();
-                              if (context.mounted) {
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                  SnackBar(
-                                    content: Text(res['success'] == true
-                                        ? 'Opening Boom Barrier...'
-                                        : (res['message']?.toString() ?? 'Gate trigger failed')),
-                                    duration: const Duration(seconds: 2),
-                                  ),
+                            onTap: () async {
+                              final matrixConfig =
+                                  await BarrierService().getConfig();
+                              final btDevice =
+                                  await BluetoothRelayService()
+                                      .getSavedDevice();
+
+                              if (!matrixConfig.isConfigured &&
+                                  btDevice == null) {
+                                if (context.mounted) {
+                                  MatrixBarrierSettingsDialog.show(context);
+                                }
+                                return;
+                              }
+
+                              if (matrixConfig.isConfigured) {
+                                await BarrierService().openBarrier(
+                                  context: context,
+                                  showFeedback: true,
+                                );
+                              }
+                              if (btDevice != null) {
+                                await BluetoothRelayService().triggerOpenGate(
+                                  context: context,
+                                  showToast: !matrixConfig.isConfigured,
                                 );
                               }
                             },
-                            child: Container(
-                              margin: const EdgeInsets.only(right: 10),
-                              decoration: BoxDecoration(
-                                shape: BoxShape.circle,
-                                border: Border.all(
-                                  color: ColorUtils.primarycolor(),
-                                  width: 0.5,
+                            onLongPress: () {
+                              MatrixBarrierSettingsDialog.show(context);
+                            },
+                            child: Tooltip(
+                              message: 'Open Barrier (Long press for settings)',
+                              child: Container(
+                                margin: const EdgeInsets.only(right: 8),
+                                decoration: BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  border: Border.all(
+                                    color: ColorUtils.primarycolor(),
+                                    width: 0.5,
+                                  ),
                                 ),
-                              ),
-                              child: CircleAvatar(
-                                radius: 18,
-                                backgroundColor: Colors.white,
-                                child: Icon(
-                                  Icons.door_sliding_outlined,
-                                  size: 22,
-                                  color: ColorUtils.primarycolor(),
+                                child: Stack(
+                                  clipBehavior: Clip.none,
+                                  children: [
+                                    CircleAvatar(
+                                      radius: 18,
+                                      backgroundColor:
+                                          ColorUtils.primarycolor(),
+                                      child: const Icon(
+                                        Icons.toll,
+                                        size: 20,
+                                        color: Colors.white,
+                                      ),
+                                    ),
+                                    ValueListenableBuilder<
+                                      RelayConnectionState
+                                    >(
+                                      valueListenable:
+                                          BluetoothRelayService()
+                                              .connectionStateNotifier,
+                                      builder: (context, state, _) {
+                                        if (state ==
+                                            RelayConnectionState.connected) {
+                                          return Positioned(
+                                            right: -1,
+                                            bottom: -1,
+                                            child: Container(
+                                              width: 11,
+                                              height: 11,
+                                              decoration: BoxDecoration(
+                                                color:
+                                                    Colors.greenAccent.shade400,
+                                                shape: BoxShape.circle,
+                                                border: Border.all(
+                                                  color: Colors.white,
+                                                  width: 2,
+                                                ),
+                                              ),
+                                            ),
+                                          );
+                                        }
+                                        return const SizedBox.shrink();
+                                      },
+                                    ),
+                                  ],
                                 ),
                               ),
                             ),
                           ),
-
                           GestureDetector(
                             onTap: () {
                               Navigator.push(
@@ -2015,22 +2101,64 @@ class _CarsTabState extends State<CarsTab> with SingleTickerProviderStateMixin {
       }
 
       // Fetch Parking Charges
-      final chargeResponse = await http.get(
-        Uri.parse(
-          '${ApiConfig.baseUrl}vendor/fetch-exit-charges?vendor_id=${widget.vendorid}&vehicleType=Car',
-        ),
-      );
-      if (chargeResponse.statusCode == 200) {
-        final Map<String, dynamic> chargeData = json.decode(
-          chargeResponse.body,
+      try {
+        final chargeResponse = await http.get(
+          Uri.parse(
+            '${ApiConfig.baseUrl}vendor/fetch-exit-charges?vendor_id=${widget.vendorid}&vehicleType=Car',
+          ),
         );
-        if (chargeData['charges'] != null) {
+        if (chargeResponse.statusCode == 200) {
+          final Map<String, dynamic> chargeData = json.decode(
+            chargeResponse.body,
+          );
+          if (chargeData['charges'] != null) {
+            LocalDbService.syncVendorChargesFromList(
+              vendorId: widget.vendorid,
+              chargesList: chargeData['charges'],
+            );
+            setState(() {
+              parkingCharges =
+                  (chargeData['charges'] as List)
+                      .map((item) => Exitcharge.fromJson(item))
+                      .toList();
+              fullDayChargeType = chargeData['fullDayCharge'] ?? '24 Hours';
+            });
+          }
+        }
+      } catch (e) {
+        print("fetch-exit-charges error (Car): $e");
+      }
+      if (parkingCharges.isEmpty) {
+        final localInit = LocalDbService.getLocalInitialCharge(
+          vendorId: widget.vendorid,
+          category: 'Car',
+        );
+        final localAdd = LocalDbService.getLocalAdditionalCharge(
+          vendorId: widget.vendorid,
+          category: 'Car',
+        );
+        final List<Exitcharge> fallbackCharges = [];
+        if (localInit != null && localInit['amount'] != null) {
+          fallbackCharges.add(
+            Exitcharge(
+              type: localInit['type']?.toString() ?? '0 to 1 hour',
+              amount: (localInit['amount'] as num?)?.toDouble() ?? 0.0,
+              fullDayCharge: '',
+            ),
+          );
+        }
+        if (localAdd != null && localAdd['amount'] != null) {
+          fallbackCharges.add(
+            Exitcharge(
+              type: localAdd['type']?.toString() ?? 'Additional 1 hour',
+              amount: (localAdd['amount'] as num?)?.toDouble() ?? 0.0,
+              fullDayCharge: '',
+            ),
+          );
+        }
+        if (fallbackCharges.isNotEmpty) {
           setState(() {
-            parkingCharges =
-                (chargeData['charges'] as List)
-                    .map((item) => Exitcharge.fromJson(item))
-                    .toList();
-            fullDayChargeType = chargeData['fullDayCharge'] ?? '24 Hours';
+            parkingCharges = fallbackCharges;
           });
         }
       }
@@ -2101,7 +2229,11 @@ class _CarsTabState extends State<CarsTab> with SingleTickerProviderStateMixin {
                 gstPercentage,
                 handlingFee,
               );
-              final maxCar = _vendor?.maxCarAmount ?? 0.0;
+              final maxCar = _vendor?.maxCarAmount ??
+                  LocalDbService.getVendorMaxCap(
+                    vendorId: widget.vendorid,
+                    vehicleType: 'car',
+                  );
               if (maxCar > 0 && total > maxCar && _isInstantBooking(booking)) {
                 total = maxCar;
               }
@@ -2417,6 +2549,7 @@ class _CarsTabState extends State<CarsTab> with SingleTickerProviderStateMixin {
                             vendorId: widget.vendorid,
                             bookType: vehicle.bookType ?? '',
                             defaultVendorName: widget.defaultVendorName,
+                            parkingCharges: parkingCharges,
                             onExitSuccess: () {
                               final currentData =
                                   bookingDataNotifier.value.toList();
@@ -2702,22 +2835,64 @@ class _BikesTabState extends State<BikesTab>
         });
       }
 
-      final chargeResponse = await http.get(
-        Uri.parse(
-          '${ApiConfig.baseUrl}vendor/fetch-exit-charges?vendor_id=${widget.vendorid}&vehicleType=Bike',
-        ),
-      );
-      if (chargeResponse.statusCode == 200) {
-        final Map<String, dynamic> chargeData = json.decode(
-          chargeResponse.body,
+      try {
+        final chargeResponse = await http.get(
+          Uri.parse(
+            '${ApiConfig.baseUrl}vendor/fetch-exit-charges?vendor_id=${widget.vendorid}&vehicleType=Bike',
+          ),
         );
-        if (chargeData['charges'] != null) {
+        if (chargeResponse.statusCode == 200) {
+          final Map<String, dynamic> chargeData = json.decode(
+            chargeResponse.body,
+          );
+          if (chargeData['charges'] != null) {
+            LocalDbService.syncVendorChargesFromList(
+              vendorId: widget.vendorid,
+              chargesList: chargeData['charges'],
+            );
+            setState(() {
+              parkingCharges =
+                  (chargeData['charges'] as List)
+                      .map((item) => Exitcharge.fromJson(item))
+                      .toList();
+              fullDayChargeType = chargeData['fullDayCharge'] ?? '24 Hours';
+            });
+          }
+        }
+      } catch (e) {
+        print("fetch-exit-charges error (Bike): $e");
+      }
+      if (parkingCharges.isEmpty) {
+        final localInit = LocalDbService.getLocalInitialCharge(
+          vendorId: widget.vendorid,
+          category: 'Bike',
+        );
+        final localAdd = LocalDbService.getLocalAdditionalCharge(
+          vendorId: widget.vendorid,
+          category: 'Bike',
+        );
+        final List<Exitcharge> fallbackCharges = [];
+        if (localInit != null && localInit['amount'] != null) {
+          fallbackCharges.add(
+            Exitcharge(
+              type: localInit['type']?.toString() ?? '0 to 1 hour',
+              amount: (localInit['amount'] as num?)?.toDouble() ?? 0.0,
+              fullDayCharge: '',
+            ),
+          );
+        }
+        if (localAdd != null && localAdd['amount'] != null) {
+          fallbackCharges.add(
+            Exitcharge(
+              type: localAdd['type']?.toString() ?? 'Additional 1 hour',
+              amount: (localAdd['amount'] as num?)?.toDouble() ?? 0.0,
+              fullDayCharge: '',
+            ),
+          );
+        }
+        if (fallbackCharges.isNotEmpty) {
           setState(() {
-            parkingCharges =
-                (chargeData['charges'] as List)
-                    .map((item) => Exitcharge.fromJson(item))
-                    .toList();
-            fullDayChargeType = chargeData['fullDayCharge'] ?? '24 Hours';
+            parkingCharges = fallbackCharges;
           });
         }
       }
@@ -2771,8 +2946,14 @@ class _BikesTabState extends State<BikesTab>
                 gstPercentage,
                 handlingFee,
               );
-              final maxBike = _vendor?.maxBikeAmount ?? 0.0;
-              if (maxBike > 0 && total > maxBike && _isInstantBooking(booking)) {
+              final maxBike = _vendor?.maxBikeAmount ??
+                  LocalDbService.getVendorMaxCap(
+                    vendorId: widget.vendorid,
+                    vehicleType: 'bike',
+                  );
+              if (maxBike > 0 &&
+                  total > maxBike &&
+                  _isInstantBooking(booking)) {
                 total = maxBike;
               }
               booking.currentCalculatedAmount = total.toStringAsFixed(2);
@@ -3087,6 +3268,7 @@ class _BikesTabState extends State<BikesTab>
                             vendorId: widget.vendorid,
                             bookType: vehicle.bookType ?? '',
                             defaultVendorName: widget.defaultVendorName,
+                            parkingCharges: parkingCharges,
                             onExitSuccess: () {
                               final currentData =
                                   bookingDataNotifier.value.toList();
@@ -3404,22 +3586,64 @@ class _OthersTabState extends State<OthersTab>
         });
       }
 
-      final chargeResponse = await http.get(
-        Uri.parse(
-          '${ApiConfig.baseUrl}vendor/fetch-exit-charges?vendor_id=${widget.vendorid}&vehicleType=Others',
-        ),
-      );
-      if (chargeResponse.statusCode == 200) {
-        final Map<String, dynamic> chargeData = json.decode(
-          chargeResponse.body,
+      try {
+        final chargeResponse = await http.get(
+          Uri.parse(
+            '${ApiConfig.baseUrl}vendor/fetch-exit-charges?vendor_id=${widget.vendorid}&vehicleType=Others',
+          ),
         );
-        if (chargeData['charges'] != null) {
+        if (chargeResponse.statusCode == 200) {
+          final Map<String, dynamic> chargeData = json.decode(
+            chargeResponse.body,
+          );
+          if (chargeData['charges'] != null) {
+            LocalDbService.syncVendorChargesFromList(
+              vendorId: widget.vendorid,
+              chargesList: chargeData['charges'],
+            );
+            setState(() {
+              parkingCharges =
+                  (chargeData['charges'] as List)
+                      .map((item) => Exitcharge.fromJson(item))
+                      .toList();
+              fullDayChargeType = chargeData['fullDayCharge'] ?? '24 Hours';
+            });
+          }
+        }
+      } catch (e) {
+        print("fetch-exit-charges error (Others): $e");
+      }
+      if (parkingCharges.isEmpty) {
+        final localInit = LocalDbService.getLocalInitialCharge(
+          vendorId: widget.vendorid,
+          category: 'Others',
+        );
+        final localAdd = LocalDbService.getLocalAdditionalCharge(
+          vendorId: widget.vendorid,
+          category: 'Others',
+        );
+        final List<Exitcharge> fallbackCharges = [];
+        if (localInit != null && localInit['amount'] != null) {
+          fallbackCharges.add(
+            Exitcharge(
+              type: localInit['type']?.toString() ?? '0 to 1 hour',
+              amount: (localInit['amount'] as num?)?.toDouble() ?? 0.0,
+              fullDayCharge: '',
+            ),
+          );
+        }
+        if (localAdd != null && localAdd['amount'] != null) {
+          fallbackCharges.add(
+            Exitcharge(
+              type: localAdd['type']?.toString() ?? 'Additional 1 hour',
+              amount: (localAdd['amount'] as num?)?.toDouble() ?? 0.0,
+              fullDayCharge: '',
+            ),
+          );
+        }
+        if (fallbackCharges.isNotEmpty) {
           setState(() {
-            parkingCharges =
-                (chargeData['charges'] as List)
-                    .map((item) => Exitcharge.fromJson(item))
-                    .toList();
-            fullDayChargeType = chargeData['fullDayCharge'] ?? '24 Hours';
+            parkingCharges = fallbackCharges;
           });
         }
       }
@@ -3473,8 +3697,14 @@ class _OthersTabState extends State<OthersTab>
                 gstPercentage,
                 handlingFee,
               );
-              final maxOthers = _vendor?.maxOthersAmount ?? 0.0;
-              if (maxOthers > 0 && total > maxOthers && _isInstantBooking(booking)) {
+              final maxOthers = _vendor?.maxOthersAmount ??
+                  LocalDbService.getVendorMaxCap(
+                    vendorId: widget.vendorid,
+                    vehicleType: 'others',
+                  );
+              if (maxOthers > 0 &&
+                  total > maxOthers &&
+                  _isInstantBooking(booking)) {
                 total = maxOthers;
               }
               booking.currentCalculatedAmount = total.toStringAsFixed(2);
@@ -3799,6 +4029,7 @@ class _OthersTabState extends State<OthersTab>
                             vendorId: widget.vendorid,
                             bookType: vehicle.bookType ?? '',
                             defaultVendorName: widget.defaultVendorName,
+                            parkingCharges: parkingCharges,
                             onExitSuccess: () {
                               final currentData =
                                   bookingDataNotifier.value.toList();
@@ -3960,6 +4191,33 @@ class _OthersTabState extends State<OthersTab>
 }
 
 class BookingAmountCalculator {
+  static DateTime? parseParkingDateTime(String date, String time) {
+    try {
+      return DateFormat("dd-MM-yyyy hh:mm a").parse("$date $time");
+    } catch (_) {
+      try {
+        final parts = "$date $time".split(' ');
+        final dateParts = parts[0].split('-');
+        final timeParts = parts[1].split(':');
+        int day = int.parse(dateParts[0]);
+        int month = int.parse(dateParts[1]);
+        int year = int.parse(dateParts[2]);
+        int hour = int.parse(timeParts[0]);
+        int minute = int.parse(timeParts[1]);
+        if (parts.length > 2 && parts[2].toUpperCase() == 'PM' && hour != 12) {
+          hour += 12;
+        } else if (parts.length > 2 &&
+            parts[2].toUpperCase() == 'AM' &&
+            hour == 12) {
+          hour = 0;
+        }
+        return DateTime(year, month, day, hour, minute);
+      } catch (_) {
+        return null;
+      }
+    }
+  }
+
   static double calculatePayableAmount({
     required Duration duration,
     required String? bookType,
@@ -3967,10 +4225,19 @@ class BookingAmountCalculator {
     required String parkedTime,
     required List<Exitcharge> parkingCharges,
     required String fullDayChargeType,
+    String? vendorId,
+    String? vehicleType,
   }) {
-    String bookTypeLower = (bookType ?? 'Hourly').toLowerCase();
-    if (bookTypeLower == 'hourly') {
-      return _calculateHourly(parkingCharges, duration);
+    String bookTypeLower = (bookType ?? 'Hourly').toLowerCase().trim();
+    if (bookTypeLower == 'hourly' ||
+        bookTypeLower.contains('hourly') ||
+        bookTypeLower.contains('instant')) {
+      return _calculateHourly(
+        parkingCharges,
+        duration,
+        vendorId: vendorId,
+        vehicleType: vehicleType,
+      );
     } else if (bookTypeLower == '24 hours' ||
         bookTypeLower == '24hours' ||
         bookTypeLower == '24hr') {
@@ -4052,7 +4319,12 @@ class BookingAmountCalculator {
     return fullDayAmount * numberOfPeriods;
   }
 
-  static double _calculateHourly(List<Exitcharge> charges, Duration duration) {
+  static double _calculateHourly(
+    List<Exitcharge> charges,
+    Duration duration, {
+    String? vendorId,
+    String? vehicleType,
+  }) {
     int totalHours = duration.inHours;
     if (duration.inMinutes % 60 > 0) totalHours += 1;
 
@@ -4067,10 +4339,13 @@ class BookingAmountCalculator {
     int minInitialHours = 5;
 
     for (var charge in charges) {
-      if (initialChargeTypes.contains(charge.type)) {
+      if (initialChargeTypes.contains(charge.type) ||
+          RegExp(r'0\s*(?:to|-)\s*\d+').hasMatch(charge.type.toLowerCase())) {
         try {
           int hours = int.parse(
-            RegExp(r'0 to (\d+)').firstMatch(charge.type)!.group(1)!,
+            RegExp(
+              r'0\s*(?:to|-)\s*(\d+)',
+            ).firstMatch(charge.type.toLowerCase())!.group(1)!,
           );
           if (hours < minInitialHours) {
             minInitialHours = hours;
@@ -4081,12 +4356,29 @@ class BookingAmountCalculator {
     }
 
     initialCharge ??= charges.isNotEmpty ? charges.first : null;
+
+    if (initialCharge == null && vendorId != null && vendorId.isNotEmpty) {
+      final localInit = LocalDbService.getLocalInitialCharge(
+        vendorId: vendorId,
+        category: vehicleType ?? 'car',
+      );
+      if (localInit != null && localInit['amount'] != null) {
+        initialCharge = Exitcharge(
+          type: localInit['type']?.toString() ?? '0 to 1 hour',
+          amount: (localInit['amount'] as num?)?.toDouble() ?? 0.0,
+          fullDayCharge: '',
+        );
+      }
+    }
+
     if (initialCharge == null) return 0.0;
 
     int initialHours = 1;
     try {
       initialHours = int.parse(
-        RegExp(r'0 to (\d+)').firstMatch(initialCharge.type)!.group(1)!,
+        RegExp(
+          r'0\s*(?:to|-)\s*(\d+)',
+        ).firstMatch(initialCharge.type.toLowerCase())!.group(1)!,
       );
     } catch (_) {}
 
@@ -4095,37 +4387,44 @@ class BookingAmountCalculator {
     double totalAmount = initialCharge.amount;
     int remainingHours = totalHours - initialHours;
 
-    final additionalChargeTypes = [
-      'Additional 1 hour',
-      'Additional 2 hours',
-      'Additional 3 hours',
-      'Additional 4 hours',
-    ];
-
     Exitcharge? additionalCharge;
     try {
       additionalCharge = charges.firstWhere(
-        (charge) => additionalChargeTypes.contains(charge.type),
+        (charge) =>
+            charge.type.toLowerCase().contains('additional') &&
+            !charge.type.toLowerCase().contains('valet'),
       );
-    } catch (_) {
+    } catch (_) {}
+
+    double addRate = additionalCharge != null ? additionalCharge.amount : 0.0;
+    int blockHours = 1;
+    if (additionalCharge != null) {
       try {
-        additionalCharge = charges.firstWhere(
-          (charge) => charge.type.toLowerCase().contains('additional'),
-        );
+        final m = RegExp(
+          r'additional\s*(\d+)',
+          caseSensitive: false,
+        ).firstMatch(additionalCharge.type);
+        if (m != null) {
+          blockHours = int.parse(m.group(1)!);
+        }
       } catch (_) {}
     }
 
-    if (additionalCharge != null) {
-      int blockHours = 1;
-      try {
-        blockHours = int.parse(
-          RegExp(
-            r'Additional (\d+)',
-          ).firstMatch(additionalCharge.type)!.group(1)!,
-        );
-      } catch (_) {}
+    if (addRate <= 0.0 && vendorId != null && vendorId.isNotEmpty) {
+      final localAdd = LocalDbService.getLocalAdditionalCharge(
+        vendorId: vendorId,
+        category: vehicleType ?? 'car',
+      );
+      if (localAdd != null && localAdd['amount'] != null) {
+        addRate = (localAdd['amount'] as num?)?.toDouble() ?? 0.0;
+        blockHours = (localAdd['blockHours'] as num?)?.toInt() ?? 1;
+      }
+    }
+
+    if (blockHours <= 0) blockHours = 1;
+    if (addRate > 0.0) {
       int blocks = (remainingHours / blockHours).ceil();
-      totalAmount += blocks * additionalCharge.amount;
+      totalAmount += blocks * addRate;
     }
 
     return totalAmount;
@@ -4935,24 +5234,33 @@ class UniversalPrintHelper {
     ).firstMatch(stsNorm);
     final v = double.tryParse(amount.toString().trim());
     double finalAmtSunmi = v ?? 0.0;
+    if (isPassOrSubscriptionSts(sts, bookType) ||
+        !_isInstantBookingStrings(sts, bookType)) {
+      valetCharge = null;
+    }
     if (!isPrintAndExit && valetCharge != null && valetCharge > 0) {
       finalAmtSunmi += valetCharge;
-      if (GlobalVendorDashCache.vendor != null && _isInstantBookingStrings(sts, bookType)) {
+      if (GlobalVendorDashCache.vendor != null &&
+          _isInstantBookingStrings(sts, bookType)) {
         final cap = GlobalVendorDashCache.vendor!.maxCarAmount;
-        if (cap > 0 && finalAmtSunmi > cap && vehicleType.toLowerCase().contains('car')) {
+        if (cap > 0 &&
+            finalAmtSunmi > cap &&
+            vehicleType.toLowerCase().contains('car')) {
           finalAmtSunmi = cap;
         }
       }
     }
     final cleanedAmt =
-        (v == null && (valetCharge == null || valetCharge == 0 || isPrintAndExit))
+        (v == null &&
+                (valetCharge == null || valetCharge == 0 || isPrintAndExit))
             ? amount.trim()
             : (finalAmtSunmi == finalAmtSunmi.roundToDouble()
                 ? finalAmtSunmi.round().toString()
                 : finalAmtSunmi.toStringAsFixed(2));
 
-    // Parking Amount is shown ONLY on exit receipts
-    if (isPrintAndExit) {
+    // Parking Amount is shown on exit receipts OR for fixed passes/subscriptions
+    final bool isFixedPassOrSubSunmi = isPassOrSubscriptionSts(sts, bookType);
+    if (isPrintAndExit || isFixedPassOrSubSunmi) {
       if (passMatch != null) {
         // Pass booking (12hr / 24hr / 48hr / 72hr)
         final passHours = passMatch.group(1);
@@ -4961,23 +5269,39 @@ class UniversalPrintHelper {
           final label = passHours == '24' ? 'Full Day' : '$passHours Hour';
           await SunmiPrinter.printText('$label Pass');
           await SunmiPrinter.lineWrap(1);
-          for (final line in formatBoxedLines('Parking Amount : Rs. $cleanedAmt')) {
+          for (final line in formatBoxedLines(
+            'Parking Amount : Rs. $cleanedAmt',
+          )) {
             await SunmiPrinter.printText(
               line,
-              style: SunmiTextStyle(fontSize: 26, align: SunmiPrintAlign.CENTER, bold: true),
+              style: SunmiTextStyle(
+                fontSize: 26,
+                align: SunmiPrintAlign.CENTER,
+                bold: true,
+              ),
             );
             await SunmiPrinter.lineWrap(1);
           }
         }
-      } else if (stsNorm == 'weekly' || stsNorm == 'monthly') {
-        // Subscription: print weekly / monthly label with the booking amount
-        final label = stsNorm == 'weekly' ? 'Weekly' : 'Monthly';
+      } else if (stsNorm == 'weekly' || stsNorm == '15day' || stsNorm == 'monthly') {
+        // Subscription: print weekly / 15 days / monthly label with the booking amount
+        final label = stsNorm == 'weekly'
+            ? 'Weekly Pass'
+            : (stsNorm == '15day' ? '15 Days Pass' : 'Monthly Pass');
         if (cleanedAmt.isNotEmpty && cleanedAmt != '0') {
           await SunmiPrinter.lineWrap(1);
-          for (final line in formatBoxedLines('$label : Rs. $cleanedAmt')) {
+          await SunmiPrinter.printText(label);
+          await SunmiPrinter.lineWrap(1);
+          for (final line in formatBoxedLines(
+            'Parking Amount : Rs. $cleanedAmt',
+          )) {
             await SunmiPrinter.printText(
               line,
-              style: SunmiTextStyle(fontSize: 26, align: SunmiPrintAlign.CENTER, bold: true),
+              style: SunmiTextStyle(
+                fontSize: 26,
+                align: SunmiPrintAlign.CENTER,
+                bold: true,
+              ),
             );
             await SunmiPrinter.lineWrap(1);
           }
@@ -5002,7 +5326,11 @@ class UniversalPrintHelper {
           for (final line in formatBoxedLines('Full Day : Rs. $displayAmt')) {
             await SunmiPrinter.printText(
               line,
-              style: SunmiTextStyle(fontSize: 26, align: SunmiPrintAlign.CENTER, bold: true),
+              style: SunmiTextStyle(
+                fontSize: 26,
+                align: SunmiPrintAlign.CENTER,
+                bold: true,
+              ),
             );
             await SunmiPrinter.lineWrap(1);
           }
@@ -5010,10 +5338,16 @@ class UniversalPrintHelper {
       } else {
         if (cleanedAmt.isNotEmpty && cleanedAmt != '0') {
           await SunmiPrinter.lineWrap(1);
-          for (final line in formatBoxedLines('Parking Amount : Rs. $cleanedAmt')) {
+          for (final line in formatBoxedLines(
+            'Parking Amount : Rs. $cleanedAmt',
+          )) {
             await SunmiPrinter.printText(
               line,
-              style: SunmiTextStyle(fontSize: 26, align: SunmiPrintAlign.CENTER, bold: true),
+              style: SunmiTextStyle(
+                fontSize: 26,
+                align: SunmiPrintAlign.CENTER,
+                bold: true,
+              ),
             );
             await SunmiPrinter.lineWrap(1);
           }
@@ -5200,24 +5534,33 @@ class UniversalPrintHelper {
     ).firstMatch(stsNormEsc);
     final escV = double.tryParse(amount.toString().trim());
     double finalAmtEsc = escV ?? 0.0;
+    if (isPassOrSubscriptionSts(sts, bookType) ||
+        !_isInstantBookingStrings(sts, bookType)) {
+      valetCharge = null;
+    }
     if (!isPrintAndExit && valetCharge != null && valetCharge > 0) {
       finalAmtEsc += valetCharge;
-      if (GlobalVendorDashCache.vendor != null && _isInstantBookingStrings(sts, bookType)) {
+      if (GlobalVendorDashCache.vendor != null &&
+          _isInstantBookingStrings(sts, bookType)) {
         final cap = GlobalVendorDashCache.vendor!.maxCarAmount;
-        if (cap > 0 && finalAmtEsc > cap && vehicleType.toLowerCase().contains('car')) {
+        if (cap > 0 &&
+            finalAmtEsc > cap &&
+            vehicleType.toLowerCase().contains('car')) {
           finalAmtEsc = cap;
         }
       }
     }
     final cleanedEscAmt =
-        (escV == null && (valetCharge == null || valetCharge == 0 || isPrintAndExit))
+        (escV == null &&
+                (valetCharge == null || valetCharge == 0 || isPrintAndExit))
             ? amount.trim()
             : (finalAmtEsc == finalAmtEsc.roundToDouble()
                 ? finalAmtEsc.round().toString()
                 : finalAmtEsc.toStringAsFixed(2));
 
-    // Parking Amount is shown ONLY on exit receipts
-    if (isPrintAndExit) {
+    // Parking Amount is shown on exit receipts OR for fixed passes/subscriptions
+    final bool isFixedPassOrSubEsc = isPassOrSubscriptionSts(sts, bookType);
+    if (isPrintAndExit || isFixedPassOrSubEsc) {
       if (passMatchEsc != null) {
         // Pass booking: print pass label + amount
         final passHours = passMatchEsc.group(1);
@@ -5226,11 +5569,21 @@ class UniversalPrintHelper {
           bytes += '$label Pass'.codeUnits;
           bytes += [0x0A];
           bytes += [0x1B, 0x61, 0x01]; // ESC a 1 (Centered)
-          bytes += [0x1D, 0x21, 0x01]; // GS ! 1 (Double height - larger font size)
-          bytes += [0x1B, 0x21, 0x18]; // ESC ! 0x18 (Double height + Bold/Emphasized)
+          bytes += [
+            0x1D,
+            0x21,
+            0x01,
+          ]; // GS ! 1 (Double height - larger font size)
+          bytes += [
+            0x1B,
+            0x21,
+            0x18,
+          ]; // ESC ! 0x18 (Double height + Bold/Emphasized)
           bytes += [0x1B, 0x45, 0x01]; // ESC E 1 (Bold ON)
           bytes += [0x1B, 0x47, 0x01]; // ESC G 1 (Double strike ON)
-          for (final line in formatBoxedLines('Parking Amount : Rs. $cleanedEscAmt')) {
+          for (final line in formatBoxedLines(
+            'Parking Amount : Rs. $cleanedEscAmt',
+          )) {
             bytes += line.codeUnits;
             bytes += [0x0A];
           }
@@ -5240,16 +5593,30 @@ class UniversalPrintHelper {
           bytes += [0x1B, 0x47, 0x00]; // ESC G 0 (Double strike OFF)
           bytes += [0x1B, 0x61, 0x00]; // ESC a 0 (Left align reset)
         }
-      } else if (stsNormEsc == 'weekly' || stsNormEsc == 'monthly') {
+      } else if (stsNormEsc == 'weekly' ||
+          stsNormEsc == '15day' ||
+          stsNormEsc == 'monthly') {
         // Subscription
-        final label = stsNormEsc == 'weekly' ? 'Weekly' : 'Monthly';
+        final label = stsNormEsc == 'weekly'
+            ? 'Weekly Pass'
+            : (stsNormEsc == '15day' ? '15 Days Pass' : 'Monthly Pass');
         if (cleanedEscAmt.isNotEmpty && cleanedEscAmt != '0') {
+          bytes += label.codeUnits;
+          bytes += [0x0A];
           bytes += [0x1B, 0x61, 0x01]; // ESC a 1 (Centered)
-          bytes += [0x1D, 0x21, 0x01]; // GS ! 1 (Double height - larger font size)
-          bytes += [0x1B, 0x21, 0x18]; // ESC ! 0x18 (Double height + Bold/Emphasized)
+          bytes += [
+            0x1D,
+            0x21,
+            0x01,
+          ]; // GS ! 1 (Double height - larger font size)
+          bytes += [
+            0x1B,
+            0x21,
+            0x18,
+          ]; // ESC ! 0x18 (Double height + Bold/Emphasized)
           bytes += [0x1B, 0x45, 0x01]; // ESC E 1 (Bold ON)
           bytes += [0x1B, 0x47, 0x01]; // ESC G 1 (Double strike ON)
-          for (final line in formatBoxedLines('$label : Rs. $cleanedEscAmt')) {
+          for (final line in formatBoxedLines('Parking Amount : Rs. $cleanedEscAmt')) {
             bytes += line.codeUnits;
             bytes += [0x0A];
           }
@@ -5277,8 +5644,16 @@ class UniversalPrintHelper {
                 : cleanedEscAmt;
         if (displayAmt.isNotEmpty && displayAmt != '0') {
           bytes += [0x1B, 0x61, 0x01]; // ESC a 1 (Centered)
-          bytes += [0x1D, 0x21, 0x01]; // GS ! 1 (Double height - larger font size)
-          bytes += [0x1B, 0x21, 0x18]; // ESC ! 0x18 (Double height + Bold/Emphasized)
+          bytes += [
+            0x1D,
+            0x21,
+            0x01,
+          ]; // GS ! 1 (Double height - larger font size)
+          bytes += [
+            0x1B,
+            0x21,
+            0x18,
+          ]; // ESC ! 0x18 (Double height + Bold/Emphasized)
           bytes += [0x1B, 0x45, 0x01]; // ESC E 1 (Bold ON)
           bytes += [0x1B, 0x47, 0x01]; // ESC G 1 (Double strike ON)
           for (final line in formatBoxedLines('Full Day : Rs. $displayAmt')) {
@@ -5294,11 +5669,21 @@ class UniversalPrintHelper {
       } else {
         if (cleanedEscAmt.isNotEmpty && cleanedEscAmt != '0') {
           bytes += [0x1B, 0x61, 0x01]; // ESC a 1 (Centered)
-          bytes += [0x1D, 0x21, 0x01]; // GS ! 1 (Double height - larger font size)
-          bytes += [0x1B, 0x21, 0x18]; // ESC ! 0x18 (Double height + Bold/Emphasized)
+          bytes += [
+            0x1D,
+            0x21,
+            0x01,
+          ]; // GS ! 1 (Double height - larger font size)
+          bytes += [
+            0x1B,
+            0x21,
+            0x18,
+          ]; // ESC ! 0x18 (Double height + Bold/Emphasized)
           bytes += [0x1B, 0x45, 0x01]; // ESC E 1 (Bold ON)
           bytes += [0x1B, 0x47, 0x01]; // ESC G 1 (Double strike ON)
-          for (final line in formatBoxedLines('Parking Amount : Rs. $cleanedEscAmt')) {
+          for (final line in formatBoxedLines(
+            'Parking Amount : Rs. $cleanedEscAmt',
+          )) {
             bytes += line.codeUnits;
             bytes += [0x0A];
           }
@@ -5409,6 +5794,54 @@ class UniversalPrintHelper {
     }
   }
 
+  /// Resolves the vendor ceiling cap for the specified vehicle type, checking
+  /// in-memory cache, persistent LocalDbService, and cached API data.
+  static double getEffectiveVendorCap({
+    required String vendorId,
+    required String vehicleType,
+  }) {
+    final v = GlobalVendorDashCache.vendor;
+    final vt = vehicleType.toLowerCase();
+    double cap = 0.0;
+    if (v != null) {
+      if (vt.contains('bike')) {
+        cap = v.maxBikeAmount;
+      } else if (vt.contains('car')) {
+        cap = v.maxCarAmount;
+      } else {
+        cap = v.maxOthersAmount;
+      }
+    }
+    if (cap <= 0.0) {
+      cap = LocalDbService.getVendorMaxCap(
+        vendorId: vendorId,
+        vehicleType: vehicleType,
+      );
+    }
+    return cap;
+  }
+
+  /// Applies the vendor's maximum daily ceiling cap to an amount for Instant/Hourly bookings.
+  static double applyCeilingCap({
+    required double amount,
+    required String vendorId,
+    required String vehicleType,
+    required String? sts,
+    required String? bookType,
+  }) {
+    if (!_isInstantBookingStrings(sts, bookType)) {
+      return amount;
+    }
+    final cap = getEffectiveVendorCap(
+      vendorId: vendorId,
+      vehicleType: vehicleType,
+    );
+    if (cap > 0 && amount > cap) {
+      return cap;
+    }
+    return amount;
+  }
+
   // Main print method - automatically detects and uses available printer
   static Future<void> printTicket({
     required BuildContext context,
@@ -5477,26 +5910,27 @@ class UniversalPrintHelper {
             final Map<String, dynamic> vData = json.decode(vendorResponse.body);
             if (vData['data'] != null) {
               GlobalVendorDashCache.vendor = Vendor.fromJson(vData['data']);
+              LocalDbService.saveVendorCaps(
+                vendorId: vendorId,
+                maxBikeAmount: GlobalVendorDashCache.vendor!.maxBikeAmount,
+                maxCarAmount: GlobalVendorDashCache.vendor!.maxCarAmount,
+                maxOthersAmount: GlobalVendorDashCache.vendor!.maxOthersAmount,
+              );
             }
           }
         } catch (_) {}
       }
-      if (GlobalVendorDashCache.vendor != null && _isInstantBookingStrings(sts, bookType)) {
-        final v = GlobalVendorDashCache.vendor!;
-        final vt = vehicleType.toLowerCase();
-        double cap = 0.0;
-        if (vt.contains('bike')) {
-          cap = v.maxBikeAmount;
-        } else if (vt.contains('car')) {
-          cap = v.maxCarAmount;
-        } else {
-          cap = v.maxOthersAmount;
-        }
+      if (_isInstantBookingStrings(sts, bookType)) {
+        final cap = getEffectiveVendorCap(
+          vendorId: vendorId,
+          vehicleType: vehicleType,
+        );
         final parsed = double.tryParse(currentAmount.trim()) ?? 0.0;
         if (cap > 0 && parsed > cap) {
-          currentAmount = (cap == cap.roundToDouble())
-              ? cap.round().toString()
-              : cap.toStringAsFixed(2);
+          currentAmount =
+              (cap == cap.roundToDouble())
+                  ? cap.round().toString()
+                  : cap.toStringAsFixed(2);
           print('Clamped printTicket amount to ceiling cap: $currentAmount');
         }
       }
@@ -5961,17 +6395,24 @@ class UniversalPrintHelper {
 
     // Fallback: Try fast-exit-data if vendor/fet was unable to provide amount
     try {
-      final fastExitUrl = Uri.parse('${ApiConfig.baseUrl}vendor/fast-exit-data/$bookingId');
-      final fastResponse = await http.get(fastExitUrl).timeout(const Duration(seconds: 4));
+      final fastExitUrl = Uri.parse(
+        '${ApiConfig.baseUrl}vendor/fast-exit-data/$bookingId',
+      );
+      final fastResponse = await http
+          .get(fastExitUrl)
+          .timeout(const Duration(seconds: 4));
       if (fastResponse.statusCode == 200) {
         final fData = json.decode(fastResponse.body);
         if (fData is Map<String, dynamic>) {
           final double cap = (fData['maxCap'] as num?)?.toDouble() ?? 0.0;
-          final String? raw = fData['amount']?.toString() ?? fData['payableAmount']?.toString();
+          final String? raw =
+              fData['amount']?.toString() ?? fData['payableAmount']?.toString();
           if (raw != null && raw.isNotEmpty && raw != '0') {
             final double parsed = double.tryParse(raw) ?? 0.0;
             if (cap > 0 && parsed > cap) {
-              return (cap == cap.roundToDouble()) ? cap.round().toString() : cap.toStringAsFixed(2);
+              return (cap == cap.roundToDouble())
+                  ? cap.round().toString()
+                  : cap.toStringAsFixed(2);
             }
             return raw.trim();
           }
@@ -5998,6 +6439,7 @@ class cardashleft extends StatelessWidget {
   final String bookType; // Add bookType parameter
   final String? defaultVendorName;
   final VoidCallback? onExitSuccess;
+  final List<dynamic>? parkingCharges;
   const cardashleft({
     super.key,
     required this.vehicle,
@@ -6006,6 +6448,7 @@ class cardashleft extends StatelessWidget {
     required this.bookType,
     this.defaultVendorName,
     this.onExitSuccess,
+    this.parkingCharges,
   });
 
   String _formatDuration(Duration? duration) {
@@ -6259,10 +6702,15 @@ class cardashleft extends StatelessWidget {
                                                 currentAmount == '0.0' ||
                                                 currentAmount == '0.00') {
                                               currentAmount =
-                                                  (vehicle.currentCalculatedAmount != null &&
-                                                          vehicle.currentCalculatedAmount!.isNotEmpty)
-                                                      ? vehicle.currentCalculatedAmount!
-                                                      : vehicle.amount.toString();
+                                                  (vehicle.currentCalculatedAmount !=
+                                                              null &&
+                                                          vehicle
+                                                              .currentCalculatedAmount!
+                                                              .isNotEmpty)
+                                                      ? vehicle
+                                                          .currentCalculatedAmount!
+                                                      : vehicle.amount
+                                                          .toString();
                                             }
 
                                             UniversalPrintHelper.printTicket(
@@ -6282,10 +6730,15 @@ class cardashleft extends StatelessWidget {
                                               amount: currentAmount,
                                               personName: vehicle.username,
                                               valetCharge:
-                                                  double.tryParse(
-                                                    vehicle.valetCharge,
-                                                  ) ??
-                                                  0.0,
+                                                  isPassOrSubscriptionSts(
+                                                        vehicle.sts,
+                                                        bookType,
+                                                      )
+                                                      ? 0.0
+                                                      : (double.tryParse(
+                                                            vehicle.valetCharge,
+                                                          ) ??
+                                                          0.0),
                                               mobileNumber:
                                                   vehicle.mobilenumber,
                                               vendorId: vendorId,
@@ -6409,7 +6862,13 @@ class cardashleft extends StatelessWidget {
                                           right: 8.0,
                                         ),
                                         child: ElevatedButton(
-                                          onPressed: () {
+                                          onPressed: () async {
+                                            if (!await OfflineAlertHelper.checkOnlineAndNotify(
+                                              context,
+                                              actionName: 'exit vehicle and complete parking',
+                                            )) {
+                                              return;
+                                            }
                                             showModalBottomSheet(
                                               context: context,
                                               isScrollControlled: true,
@@ -6434,7 +6893,12 @@ class cardashleft extends StatelessWidget {
                                                             ),
                                                       ),
                                                       child: Exitpage(
-                                                        maxCap: GlobalVendorDashCache.vendor?.maxCarAmount,
+                                                        initialParkingCharges:
+                                                            parkingCharges,
+                                                        maxCap:
+                                                            GlobalVendorDashCache
+                                                                .vendor
+                                                                ?.maxCarAmount,
                                                         paymentMode:
                                                             globalSelectedPaymentModes[vehicle
                                                                 .id] ??
@@ -6448,9 +6912,20 @@ class cardashleft extends StatelessWidget {
                                                         bookingid: vehicle.id,
                                                         amount: vehicle.amount,
                                                         isValet:
+                                                            !isPassOrSubscriptionSts(
+                                                              vehicle.sts,
+                                                              vehicle.bookType,
+                                                            ) &&
                                                             vehicle.isValet,
                                                         valetCharge:
-                                                            vehicle.valetCharge,
+                                                            isPassOrSubscriptionSts(
+                                                                  vehicle.sts,
+                                                                  vehicle
+                                                                      .bookType,
+                                                                )
+                                                                ? '0'
+                                                                : vehicle
+                                                                    .valetCharge,
                                                         parkingdate:
                                                             vehicle.parkingDate,
                                                         vehiclenumber:
@@ -6745,27 +7220,6 @@ class cardashleft extends StatelessWidget {
                                     ),
                                   ],
                                 ),
-                                if (vehicle.status == 'PARKED' &&
-                                    vehicle.currentCalculatedAmount != null)
-                                  Row(
-                                    children: [
-                                      Text(
-                                        'Payable Amount: ',
-                                        style: GoogleFonts.poppins(
-                                          fontSize: 14,
-                                          fontWeight: FontWeight.bold,
-                                        ),
-                                      ),
-                                      Text(
-                                        "â‚¹${vehicle.currentCalculatedAmount}",
-                                        style: GoogleFonts.poppins(
-                                          fontSize: 14,
-                                          fontWeight: FontWeight.bold,
-                                          color: ColorUtils.primarycolor(),
-                                        ),
-                                      ),
-                                    ],
-                                  ),
 
                                 Row(
                                   mainAxisAlignment: MainAxisAlignment.start,
@@ -6808,6 +7262,7 @@ class bikedashleft extends StatelessWidget {
   final String bookType; // Add bookType parameter
   final String? defaultVendorName;
   final VoidCallback? onExitSuccess;
+  final List<dynamic>? parkingCharges;
   const bikedashleft({
     super.key,
     required this.vehicle,
@@ -6816,6 +7271,7 @@ class bikedashleft extends StatelessWidget {
     required this.bookType,
     this.defaultVendorName,
     this.onExitSuccess,
+    this.parkingCharges,
   });
   String formatWithSuffix(DateTime date) {
     int day = date.day;
@@ -7068,10 +7524,15 @@ class bikedashleft extends StatelessWidget {
                                                 currentAmount == '0.0' ||
                                                 currentAmount == '0.00') {
                                               currentAmount =
-                                                  (vehicle.currentCalculatedAmount != null &&
-                                                          vehicle.currentCalculatedAmount!.isNotEmpty)
-                                                      ? vehicle.currentCalculatedAmount!
-                                                      : vehicle.amount.toString();
+                                                  (vehicle.currentCalculatedAmount !=
+                                                              null &&
+                                                          vehicle
+                                                              .currentCalculatedAmount!
+                                                              .isNotEmpty)
+                                                      ? vehicle
+                                                          .currentCalculatedAmount!
+                                                      : vehicle.amount
+                                                          .toString();
                                             }
 
                                             UniversalPrintHelper.printTicket(
@@ -7091,10 +7552,15 @@ class bikedashleft extends StatelessWidget {
                                               amount: currentAmount,
                                               personName: vehicle.username,
                                               valetCharge:
-                                                  double.tryParse(
-                                                    vehicle.valetCharge,
-                                                  ) ??
-                                                  0.0,
+                                                  isPassOrSubscriptionSts(
+                                                        vehicle.sts,
+                                                        bookType,
+                                                      )
+                                                      ? 0.0
+                                                      : (double.tryParse(
+                                                            vehicle.valetCharge,
+                                                          ) ??
+                                                          0.0),
                                               mobileNumber:
                                                   vehicle.mobilenumber,
                                               vendorId: vendorId,
@@ -7218,7 +7684,13 @@ class bikedashleft extends StatelessWidget {
                                           right: 8.0,
                                         ),
                                         child: ElevatedButton(
-                                          onPressed: () {
+                                          onPressed: () async {
+                                            if (!await OfflineAlertHelper.checkOnlineAndNotify(
+                                              context,
+                                              actionName: 'exit vehicle and complete parking',
+                                            )) {
+                                              return;
+                                            }
                                             showModalBottomSheet(
                                               context: context,
                                               isScrollControlled: true,
@@ -7243,7 +7715,12 @@ class bikedashleft extends StatelessWidget {
                                                             ),
                                                       ),
                                                       child: Exitpage(
-                                                        maxCap: GlobalVendorDashCache.vendor?.maxBikeAmount,
+                                                        initialParkingCharges:
+                                                            parkingCharges,
+                                                        maxCap:
+                                                            GlobalVendorDashCache
+                                                                .vendor
+                                                                ?.maxBikeAmount,
                                                         paymentMode:
                                                             globalSelectedPaymentModes[vehicle
                                                                 .id] ??
@@ -7257,9 +7734,20 @@ class bikedashleft extends StatelessWidget {
                                                         bookingid: vehicle.id,
                                                         amount: vehicle.amount,
                                                         isValet:
+                                                            !isPassOrSubscriptionSts(
+                                                              vehicle.sts,
+                                                              vehicle.bookType,
+                                                            ) &&
                                                             vehicle.isValet,
                                                         valetCharge:
-                                                            vehicle.valetCharge,
+                                                            isPassOrSubscriptionSts(
+                                                                  vehicle.sts,
+                                                                  vehicle
+                                                                      .bookType,
+                                                                )
+                                                                ? '0'
+                                                                : vehicle
+                                                                    .valetCharge,
                                                         parkingdate:
                                                             vehicle.parkingDate,
                                                         vehiclenumber:
@@ -7554,27 +8042,6 @@ class bikedashleft extends StatelessWidget {
                                     ),
                                   ],
                                 ),
-                                if (vehicle.status == 'PARKED' &&
-                                    vehicle.currentCalculatedAmount != null)
-                                  Row(
-                                    children: [
-                                      Text(
-                                        'Payable Amount: ',
-                                        style: GoogleFonts.poppins(
-                                          fontSize: 14,
-                                          fontWeight: FontWeight.bold,
-                                        ),
-                                      ),
-                                      Text(
-                                        "â‚¹${vehicle.currentCalculatedAmount}",
-                                        style: GoogleFonts.poppins(
-                                          fontSize: 14,
-                                          fontWeight: FontWeight.bold,
-                                          color: ColorUtils.primarycolor(),
-                                        ),
-                                      ),
-                                    ],
-                                  ),
 
                                 Row(
                                   mainAxisAlignment: MainAxisAlignment.start,
@@ -7617,6 +8084,7 @@ class othersdashleft extends StatelessWidget {
   final String bookType; // Add bookType parameter
   final String? defaultVendorName;
   final VoidCallback? onExitSuccess;
+  final List<dynamic>? parkingCharges;
   const othersdashleft({
     super.key,
     required this.vehicle,
@@ -7625,6 +8093,7 @@ class othersdashleft extends StatelessWidget {
     required this.bookType,
     this.defaultVendorName,
     this.onExitSuccess,
+    this.parkingCharges,
   });
   String formatWithSuffix(DateTime date) {
     int day = date.day;
@@ -7877,10 +8346,15 @@ class othersdashleft extends StatelessWidget {
                                                 currentAmount == '0.0' ||
                                                 currentAmount == '0.00') {
                                               currentAmount =
-                                                  (vehicle.currentCalculatedAmount != null &&
-                                                          vehicle.currentCalculatedAmount!.isNotEmpty)
-                                                      ? vehicle.currentCalculatedAmount!
-                                                      : vehicle.amount.toString();
+                                                  (vehicle.currentCalculatedAmount !=
+                                                              null &&
+                                                          vehicle
+                                                              .currentCalculatedAmount!
+                                                              .isNotEmpty)
+                                                      ? vehicle
+                                                          .currentCalculatedAmount!
+                                                      : vehicle.amount
+                                                          .toString();
                                             }
 
                                             UniversalPrintHelper.printTicket(
@@ -7900,10 +8374,15 @@ class othersdashleft extends StatelessWidget {
                                               amount: currentAmount,
                                               personName: vehicle.username,
                                               valetCharge:
-                                                  double.tryParse(
-                                                    vehicle.valetCharge,
-                                                  ) ??
-                                                  0.0,
+                                                  isPassOrSubscriptionSts(
+                                                        vehicle.sts,
+                                                        bookType,
+                                                      )
+                                                      ? 0.0
+                                                      : (double.tryParse(
+                                                            vehicle.valetCharge,
+                                                          ) ??
+                                                          0.0),
                                               mobileNumber:
                                                   vehicle.mobilenumber,
                                               vendorId: vendorId,
@@ -8027,7 +8506,13 @@ class othersdashleft extends StatelessWidget {
                                           right: 8.0,
                                         ),
                                         child: ElevatedButton(
-                                          onPressed: () {
+                                          onPressed: () async {
+                                            if (!await OfflineAlertHelper.checkOnlineAndNotify(
+                                              context,
+                                              actionName: 'exit vehicle and complete parking',
+                                            )) {
+                                              return;
+                                            }
                                             showModalBottomSheet(
                                               context: context,
                                               isScrollControlled: true,
@@ -8052,7 +8537,12 @@ class othersdashleft extends StatelessWidget {
                                                             ),
                                                       ),
                                                       child: Exitpage(
-                                                        maxCap: GlobalVendorDashCache.vendor?.maxOthersAmount,
+                                                        initialParkingCharges:
+                                                            parkingCharges,
+                                                        maxCap:
+                                                            GlobalVendorDashCache
+                                                                .vendor
+                                                                ?.maxOthersAmount,
                                                         paymentMode:
                                                             globalSelectedPaymentModes[vehicle
                                                                 .id] ??
@@ -8066,9 +8556,20 @@ class othersdashleft extends StatelessWidget {
                                                         bookingid: vehicle.id,
                                                         amount: vehicle.amount,
                                                         isValet:
+                                                            !isPassOrSubscriptionSts(
+                                                              vehicle.sts,
+                                                              vehicle.bookType,
+                                                            ) &&
                                                             vehicle.isValet,
                                                         valetCharge:
-                                                            vehicle.valetCharge,
+                                                            isPassOrSubscriptionSts(
+                                                                  vehicle.sts,
+                                                                  vehicle
+                                                                      .bookType,
+                                                                )
+                                                                ? '0'
+                                                                : vehicle
+                                                                    .valetCharge,
                                                         parkingdate:
                                                             vehicle.parkingDate,
                                                         vehiclenumber:
@@ -8363,29 +8864,6 @@ class othersdashleft extends StatelessWidget {
                                     ),
                                   ],
                                 ),
-                                if (vehicle.status == 'PARKED' &&
-                                    vehicle.currentCalculatedAmount != null &&
-                                    vehicle.currentCalculatedAmount!.isNotEmpty)
-                                  Row(
-                                    children: [
-                                      Text(
-                                        'Payable Amount:',
-                                        style: GoogleFonts.poppins(
-                                          fontSize: 14,
-                                          fontWeight: FontWeight.bold,
-                                          color: ColorUtils.primarycolor(),
-                                        ),
-                                      ),
-                                      Text(
-                                        " â‚¹${vehicle.currentCalculatedAmount}",
-                                        style: GoogleFonts.poppins(
-                                          fontSize: 14,
-                                          fontWeight: FontWeight.bold,
-                                          color: ColorUtils.primarycolor(),
-                                        ),
-                                      ),
-                                    ],
-                                  ),
 
                                 Row(
                                   mainAxisAlignment: MainAxisAlignment.start,
@@ -8786,10 +9264,15 @@ class vendordashright extends StatelessWidget {
                                             amount: currentAmount,
                                             personName: vehicle.username,
                                             valetCharge:
-                                                double.tryParse(
-                                                  vehicle.valetCharge,
-                                                ) ??
-                                                0.0,
+                                                isPassOrSubscriptionSts(
+                                                      vehicle.sts,
+                                                      bookType,
+                                                    )
+                                                    ? 0.0
+                                                    : (double.tryParse(
+                                                          vehicle.valetCharge,
+                                                        ) ??
+                                                        0.0),
                                             mobileNumber: vehicle.mobilenumber,
                                             vendorId: vendorId,
                                             bookType: bookType,
@@ -9309,6 +9792,14 @@ class DashQuickExitHelper {
       return;
     }
 
+    // Strictly block exit when offline and notify the operator
+    if (!await OfflineAlertHelper.checkOnlineAndNotify(
+      context,
+      actionName: 'exit vehicle and complete parking',
+    )) {
+      return;
+    }
+
     try {
       double baseAmt = 0.0;
       if (vehicle.currentCalculatedAmount != null &&
@@ -9316,7 +9807,8 @@ class DashQuickExitHelper {
           vehicle.currentCalculatedAmount != '0' &&
           vehicle.currentCalculatedAmount != '0.0' &&
           vehicle.currentCalculatedAmount != '0.00') {
-        baseAmt = double.tryParse(vehicle.currentCalculatedAmount!.trim()) ?? 0.0;
+        baseAmt =
+            double.tryParse(vehicle.currentCalculatedAmount!.trim()) ?? 0.0;
       }
 
       if (baseAmt <= 0) {
@@ -9328,15 +9820,46 @@ class DashQuickExitHelper {
         } catch (_) {}
       }
 
+      if (_isInstantBooking(vehicle) || baseAmt <= 0) {
+        try {
+          final dt = BookingAmountCalculator.parseParkingDateTime(
+            vehicle.parkingDate,
+            vehicle.parkingTime,
+          );
+          if (dt != null) {
+            final elapsed = DateTime.now().difference(dt);
+            final calcAmt = BookingAmountCalculator.calculatePayableAmount(
+              duration: elapsed,
+              bookType: vehicle.bookType,
+              parkedDate: vehicle.parkingDate,
+              parkedTime: vehicle.parkingTime,
+              parkingCharges: [],
+              fullDayChargeType: '24 Hours',
+              vendorId: vendorId,
+              vehicleType: vehicle.vehicletype,
+            );
+            if (calcAmt > 0) {
+              baseAmt = calcAmt;
+            }
+          }
+        } catch (_) {}
+      }
+
       if (baseAmt <= 0) {
         baseAmt = double.tryParse(vehicle.amount.toString().trim()) ?? 0.0;
       }
 
-      // Add valet charge if vehicle has valet
-      final double valetAmt = (vehicle.isValet ||
-              (double.tryParse(vehicle.valetCharge) ?? 0.0) > 0)
-          ? (double.tryParse(vehicle.valetCharge) ?? 0.0)
-          : 0.0;
+      // Add valet charge if vehicle has valet (passes/subscriptions excluded)
+      final bool isExcludedPlan = isPassOrSubscriptionSts(
+        vehicle.sts,
+        bookType,
+      );
+      final double valetAmt =
+          (!isExcludedPlan &&
+                  (vehicle.isValet ||
+                      (double.tryParse(vehicle.valetCharge) ?? 0.0) > 0))
+              ? (double.tryParse(vehicle.valetCharge) ?? 0.0)
+              : 0.0;
       double finalTotal = baseAmt + valetAmt;
 
       if (GlobalVendorDashCache.vendor == null && vendorId.isNotEmpty) {
@@ -9352,30 +9875,29 @@ class DashQuickExitHelper {
             final Map<String, dynamic> vData = json.decode(vendorResponse.body);
             if (vData['data'] != null) {
               GlobalVendorDashCache.vendor = Vendor.fromJson(vData['data']);
+              LocalDbService.saveVendorCaps(
+                vendorId: vendorId,
+                maxBikeAmount: GlobalVendorDashCache.vendor!.maxBikeAmount,
+                maxCarAmount: GlobalVendorDashCache.vendor!.maxCarAmount,
+                maxOthersAmount: GlobalVendorDashCache.vendor!.maxOthersAmount,
+              );
             }
           }
         } catch (_) {}
       }
 
-      if (GlobalVendorDashCache.vendor != null && _isInstantBooking(vehicle)) {
-        final v = GlobalVendorDashCache.vendor!;
-        final vt = vehicle.vehicletype.toLowerCase();
-        double cap = 0.0;
-        if (vt.contains('bike')) {
-          cap = v.maxBikeAmount;
-        } else if (vt.contains('car')) {
-          cap = v.maxCarAmount;
-        } else {
-          cap = v.maxOthersAmount;
-        }
-        if (cap > 0 && finalTotal > cap) {
-          finalTotal = cap;
-        }
-      }
+      finalTotal = UniversalPrintHelper.applyCeilingCap(
+        amount: finalTotal,
+        vendorId: vendorId,
+        vehicleType: vehicle.vehicletype,
+        sts: vehicle.sts,
+        bookType: bookType,
+      );
 
-      final String currentAmount = (finalTotal == finalTotal.roundToDouble())
-          ? finalTotal.round().toString()
-          : finalTotal.toStringAsFixed(2);
+      final String currentAmount =
+          (finalTotal == finalTotal.roundToDouble())
+              ? finalTotal.round().toString()
+              : finalTotal.toStringAsFixed(2);
 
       String durationForReceipt = '';
       final dt = UniversalPrintHelper.tryParseDateTime(
@@ -9394,7 +9916,10 @@ class DashQuickExitHelper {
               durationForReceipt == '00 Hours 00 Minutes') &&
           vehicle.payableDuration != Duration.zero) {
         final h = vehicle.payableDuration.inHours.toString().padLeft(2, '0');
-        final m = (vehicle.payableDuration.inMinutes % 60).toString().padLeft(2, '0');
+        final m = (vehicle.payableDuration.inMinutes % 60).toString().padLeft(
+          2,
+          '0',
+        );
         durationForReceipt = '$h Hours $m Minutes';
       }
       if (durationForReceipt.isEmpty ||
@@ -9546,6 +10071,12 @@ class DashQuickExitHelper {
           paymentMode: paymentMode,
         );
         GlobalVendorSearchCache.allVendors = [];
+        // Trigger Matrix COSEC / Bluetooth relay barrier to open
+        BarrierService().openBarrier(context: context);
+        BluetoothRelayService().triggerOpenGate(
+          context: context,
+          showToast: true,
+        );
         if (context.mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
@@ -9556,53 +10087,12 @@ class DashQuickExitHelper {
       } else {
         throw Exception('Failed to exit vehicle (${response.statusCode})');
       }
+    } on SocketException {
+      throw Exception('Network unreachable. Please check your internet connection.');
+    } on TimeoutException {
+      throw Exception('Exit request timed out. Please check your internet connection.');
     } catch (e) {
-      final isOffline =
-          e.toString().contains('SocketException') ||
-          e.toString().contains('TimeoutException');
-      if (isOffline) {
-        // Offline Exit Flow
-        await LocalDbService.addPendingAction({
-          'type': 'EXIT_BOOKING',
-          'offline_id': bookingId,
-          'payload': {'bookingId': bookingId, ...requestBody},
-        });
-        await LocalDbService.markBookingCompletedOffline(
-          bookingId,
-          amount: double.tryParse(
-            requestBody['totalamout']?.toString() ??
-                requestBody['amount']?.toString() ??
-                '0',
-          ),
-          paymentMode: paymentMode,
-        );
-        GlobalRecentExits.exitedBookingIds.add(bookingId);
-        GlobalVendorDashCache.carsOnParking?.removeWhere(
-          (v) => v.id == bookingId,
-        );
-        GlobalVendorDashCache.bikesOnParking?.removeWhere(
-          (v) => v.id == bookingId,
-        );
-        GlobalVendorDashCache.othersOnParking?.removeWhere(
-          (v) => v.id == bookingId,
-        );
-        GlobalVendorDashCache.carsCompleted = null;
-        GlobalVendorDashCache.bikesCompleted = null;
-        GlobalVendorDashCache.othersCompleted = null;
-        GlobalVendorSearchCache.allVendors = [];
-
-        if (context.mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text(
-                'Vehicle exited offline ($paymentMode)! Will sync later.',
-              ),
-            ),
-          );
-        }
-      } else {
-        throw Exception('Failed to exit vehicle: $e');
-      }
+      throw Exception('Failed to exit vehicle: $e');
     }
   }
 

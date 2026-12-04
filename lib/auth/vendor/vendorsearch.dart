@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:http/http.dart' as http;
@@ -15,10 +16,14 @@ import 'package:mywheels/auth/customer/parking/parkindetails.dart';
 import 'package:tab_container/tab_container.dart';
 import 'package:mywheels/auth/vendor/vendorcreatebooking.dart';
 import 'package:connectivity_plus/connectivity_plus.dart';
+import 'package:mywheels/utils/offline_alert_helper.dart';
 import 'package:mywheels/services/local_db_service.dart';
 import 'package:mywheels/auth/vendor/booking_ticket_dialog.dart';
-import 'package:mywheels/services/usb_relay_service.dart';
 import 'package:mywheels/utils/vehicle_image_widget.dart';
+import 'package:mywheels/services/bluetooth_relay_service.dart';
+import 'package:mywheels/services/barrier_service.dart';
+import 'package:mywheels/auth/vendor/barrier_settings_dialog.dart';
+import 'package:mywheels/auth/vendor/matrix_barrier_settings_dialog.dart';
 
 class GlobalVendorSearchCache {
   static String? vendorId;
@@ -73,6 +78,14 @@ class _vSearchScreenState extends State<vSearchScreen>
     if (_isCheckingExit[bookingId] == true || _isExiting[bookingId] == true)
       return;
 
+    // Strictly block exit when offline and notify the operator
+    if (!await OfflineAlertHelper.checkOnlineAndNotify(
+      context,
+      actionName: 'exit vehicle and complete parking',
+    )) {
+      return;
+    }
+
     setState(() => _isCheckingExit[bookingId] = true);
     try {
       String amountStr = '0';
@@ -119,9 +132,19 @@ class _vSearchScreenState extends State<vSearchScreen>
                         bookingid: bookingId,
                         amount: vehicle['amount']?.toString() ?? '0',
                         isValet:
-                            vehicle['isValet'] == true ||
-                            vehicle['isValet'] == 'true',
-                        valetCharge: vehicle['valetCharge']?.toString() ?? '0',
+                            !isPassOrSubscriptionSts(
+                              vehicle['sts']?.toString(),
+                              vehicle['bookType']?.toString(),
+                            ) &&
+                            (vehicle['isValet'] == true ||
+                                vehicle['isValet'] == 'true'),
+                        valetCharge:
+                            isPassOrSubscriptionSts(
+                                  vehicle['sts']?.toString(),
+                                  vehicle['bookType']?.toString(),
+                                )
+                                ? '0'
+                                : (vehicle['valetCharge']?.toString() ?? '0'),
                         parkingdate:
                             vehicle['parkedDate'] ??
                             vehicle['parkingDate'] ??
@@ -140,14 +163,19 @@ class _vSearchScreenState extends State<vSearchScreen>
                         bookType: vehicle['bookType'] ?? 'Hourly',
                         onExitSuccess: () {
                           GlobalRecentExits.exitedBookingIds.add(bookingId);
-                          GlobalVendorDashCache.carsOnParking?.removeWhere((v) => v.id == bookingId);
-                          GlobalVendorDashCache.bikesOnParking?.removeWhere((v) => v.id == bookingId);
-                          GlobalVendorDashCache.othersOnParking?.removeWhere((v) => v.id == bookingId);
+                          GlobalVendorDashCache.carsOnParking?.removeWhere(
+                            (v) => v.id == bookingId,
+                          );
+                          GlobalVendorDashCache.bikesOnParking?.removeWhere(
+                            (v) => v.id == bookingId,
+                          );
+                          GlobalVendorDashCache.othersOnParking?.removeWhere(
+                            (v) => v.id == bookingId,
+                          );
                           GlobalVendorDashCache.carsCompleted = null;
                           GlobalVendorDashCache.bikesCompleted = null;
                           GlobalVendorDashCache.othersCompleted = null;
                           LocalDbService.markBookingCompletedOffline(bookingId);
-                          UsbRelayService.autoOpenIfEnabled(event: 'exit');
 
                           final now = DateTime.now();
                           final formattedDate = DateFormat(
@@ -233,8 +261,7 @@ class _vSearchScreenState extends State<vSearchScreen>
 
     setState(() {
       for (var vehicle in allVendors) {
-        if (vehicle['status'] == 'PARKED' ||
-            vehicle['status'] == 'parked') {
+        if (vehicle['status'] == 'PARKED' || vehicle['status'] == 'parked') {
           try {
             final parkedDateTime = _parseDateTime(
               vehicle['parkedDate'] ?? vehicle['parkingDate'],
@@ -584,6 +611,14 @@ class _vSearchScreenState extends State<vSearchScreen>
       return;
     }
 
+    // Strictly block exit when offline and notify the operator
+    if (!await OfflineAlertHelper.checkOnlineAndNotify(
+      context,
+      actionName: 'exit vehicle and complete parking',
+    )) {
+      return;
+    }
+
     _setExiting(bookingId, true);
     try {
       print(
@@ -593,19 +628,22 @@ class _vSearchScreenState extends State<vSearchScreen>
       // 1. Check if vehicle exists in GlobalVendorDashCache
       Bookingdata? dashVehicle;
       try {
-        dashVehicle = GlobalVendorDashCache.carsOnParking
-            ?.firstWhere((v) => v.id == bookingId);
+        dashVehicle = GlobalVendorDashCache.carsOnParking?.firstWhere(
+          (v) => v.id == bookingId,
+        );
       } catch (_) {}
       if (dashVehicle == null) {
         try {
-          dashVehicle = GlobalVendorDashCache.bikesOnParking
-              ?.firstWhere((v) => v.id == bookingId);
+          dashVehicle = GlobalVendorDashCache.bikesOnParking?.firstWhere(
+            (v) => v.id == bookingId,
+          );
         } catch (_) {}
       }
       if (dashVehicle == null) {
         try {
-          dashVehicle = GlobalVendorDashCache.othersOnParking
-              ?.firstWhere((v) => v.id == bookingId);
+          dashVehicle = GlobalVendorDashCache.othersOnParking?.firstWhere(
+            (v) => v.id == bookingId,
+          );
         } catch (_) {}
       }
 
@@ -616,7 +654,8 @@ class _vSearchScreenState extends State<vSearchScreen>
           dashVehicle.currentCalculatedAmount != '0' &&
           dashVehicle.currentCalculatedAmount != '0.0' &&
           dashVehicle.currentCalculatedAmount != '0.00') {
-        baseAmt = double.tryParse(dashVehicle.currentCalculatedAmount!.trim()) ?? 0.0;
+        baseAmt =
+            double.tryParse(dashVehicle.currentCalculatedAmount!.trim()) ?? 0.0;
       }
 
       if (baseAmt <= 0) {
@@ -629,46 +668,57 @@ class _vSearchScreenState extends State<vSearchScreen>
       }
 
       if (baseAmt <= 0) {
-        baseAmt = double.tryParse(vehicle['amount']?.toString().trim() ?? '0') ?? 0.0;
+        baseAmt =
+            double.tryParse(vehicle['amount']?.toString().trim() ?? '0') ?? 0.0;
       }
 
-      // Add valet charge if vehicle has valet
-      final double valetAmt = (vehicle['isValet'] == true ||
-              vehicle['isValet'] == 'true' ||
-              (double.tryParse(vehicle['valetCharge']?.toString() ?? '0') ?? 0.0) > 0)
-          ? (double.tryParse(vehicle['valetCharge']?.toString() ?? '0') ?? 0.0)
-          : 0.0;
+      // Add valet charge if vehicle has valet (passes/subscriptions excluded)
+      final bool isExcludedPlan = isPassOrSubscriptionSts(
+        vehicle['sts']?.toString(),
+        vehicle['bookType']?.toString(),
+      );
+      final double valetAmt =
+          (!isExcludedPlan &&
+                  (vehicle['isValet'] == true ||
+                      vehicle['isValet'] == 'true' ||
+                      (double.tryParse(
+                                vehicle['valetCharge']?.toString() ?? '0',
+                              ) ??
+                              0.0) >
+                          0))
+              ? (double.tryParse(vehicle['valetCharge']?.toString() ?? '0') ??
+                  0.0)
+              : 0.0;
       double finalTotal = baseAmt + valetAmt;
 
-      // Apply vendor max cap if available
-      if (GlobalVendorDashCache.vendor != null) {
-        final v = GlobalVendorDashCache.vendor!;
-        final vt = (vehicle['vehicleType'] ?? '').toString().toLowerCase();
-        double cap = 0.0;
-        if (vt.contains('bike')) {
-          cap = v.maxBikeAmount;
-        } else if (vt.contains('car')) {
-          cap = v.maxCarAmount;
-        } else {
-          cap = v.maxOthersAmount;
-        }
-        if (cap > 0 && finalTotal > cap) {
-          finalTotal = cap;
-        }
-      }
+      // Apply vendor max cap (checks in-memory cache, LocalDbService, and cached API data)
+      finalTotal = UniversalPrintHelper.applyCeilingCap(
+        amount: finalTotal,
+        vendorId: (vehicle['vendorId'] ?? vehicle['vendorid'] ?? widget.vendorid ?? '').toString(),
+        vehicleType: (vehicle['vehicleType'] ?? vehicle['vehicletype'] ?? '').toString(),
+        sts: vehicle['sts']?.toString(),
+        bookType: vehicle['bookType']?.toString(),
+      );
 
       final String pmKey =
           vehicle['_id']?.toString() ?? vehicle['id']?.toString() ?? bookingId;
       final paymentMode = _paymentModes[pmKey] ?? 'Online';
 
-      final String currentAmount = (finalTotal == finalTotal.roundToDouble())
-          ? finalTotal.round().toString()
-          : finalTotal.toStringAsFixed(2);
+      final String currentAmount =
+          (finalTotal == finalTotal.roundToDouble())
+              ? finalTotal.round().toString()
+              : finalTotal.toStringAsFixed(2);
 
       GlobalRecentExits.exitedBookingIds.add(bookingId);
-      GlobalVendorDashCache.carsOnParking?.removeWhere((v) => v.id == bookingId);
-      GlobalVendorDashCache.bikesOnParking?.removeWhere((v) => v.id == bookingId);
-      GlobalVendorDashCache.othersOnParking?.removeWhere((v) => v.id == bookingId);
+      GlobalVendorDashCache.carsOnParking?.removeWhere(
+        (v) => v.id == bookingId,
+      );
+      GlobalVendorDashCache.bikesOnParking?.removeWhere(
+        (v) => v.id == bookingId,
+      );
+      GlobalVendorDashCache.othersOnParking?.removeWhere(
+        (v) => v.id == bookingId,
+      );
       GlobalVendorDashCache.carsCompleted = null;
       GlobalVendorDashCache.bikesCompleted = null;
       GlobalVendorDashCache.othersCompleted = null;
@@ -677,8 +727,6 @@ class _vSearchScreenState extends State<vSearchScreen>
         amount: double.tryParse(currentAmount) ?? finalTotal,
         paymentMode: paymentMode,
       );
-      // Auto-open barrier on exit if enabled
-      UsbRelayService.autoOpenIfEnabled(event: 'exit');
 
       if (mounted) {
         setState(() {
@@ -708,24 +756,26 @@ class _vSearchScreenState extends State<vSearchScreen>
 
       if (!mounted) return;
       try {
-        final String resolvedParkingDate = (vehicle['parkedDate'] ??
-                vehicle['parkingDate'] ??
-                vehicle['parkeddate'] ??
-                vehicle['parkingdate'] ??
-                vehicle['bookingDate'] ??
-                vehicle['bookingdate'] ??
-                '')
-            .toString()
-            .trim();
-        final String resolvedParkingTime = (vehicle['parkedTime'] ??
-                vehicle['parkingTime'] ??
-                vehicle['parkedtime'] ??
-                vehicle['parkingtime'] ??
-                vehicle['bookingTime'] ??
-                vehicle['bookingtime'] ??
-                '')
-            .toString()
-            .trim();
+        final String resolvedParkingDate =
+            (vehicle['parkedDate'] ??
+                    vehicle['parkingDate'] ??
+                    vehicle['parkeddate'] ??
+                    vehicle['parkingdate'] ??
+                    vehicle['bookingDate'] ??
+                    vehicle['bookingdate'] ??
+                    '')
+                .toString()
+                .trim();
+        final String resolvedParkingTime =
+            (vehicle['parkedTime'] ??
+                    vehicle['parkingTime'] ??
+                    vehicle['parkedtime'] ??
+                    vehicle['parkingtime'] ??
+                    vehicle['bookingTime'] ??
+                    vehicle['bookingtime'] ??
+                    '')
+                .toString()
+                .trim();
 
         String durationForReceipt = '';
         DateTime? parkedDT = UniversalPrintHelper.tryParseDateTime(
@@ -790,17 +840,20 @@ class _vSearchScreenState extends State<vSearchScreen>
           invoiceId: vehicle['invoiceid']?.toString(),
           vehicleType: vehicle['vehicleType'] ?? '',
           vehicleNumber: vehicle['vehicleNumber'] ?? '',
-          parkingDate: resolvedParkingDate.isNotEmpty
-              ? resolvedParkingDate
-              : (vehicle['parkedDate'] ?? vehicle['parkingDate'] ?? ''),
-          parkingTime: resolvedParkingTime.isNotEmpty
-              ? resolvedParkingTime
-              : (vehicle['parkedTime'] ?? vehicle['parkingTime'] ?? ''),
+          parkingDate:
+              resolvedParkingDate.isNotEmpty
+                  ? resolvedParkingDate
+                  : (vehicle['parkedDate'] ?? vehicle['parkingDate'] ?? ''),
+          parkingTime:
+              resolvedParkingTime.isNotEmpty
+                  ? resolvedParkingTime
+                  : (vehicle['parkedTime'] ?? vehicle['parkingTime'] ?? ''),
           amount: currentAmount,
           personName: vehicle['personName'] ?? '',
-          valetCharge: null, // currentAmount already includes baseAmt + valetAmt
+          valetCharge:
+              null, // currentAmount already includes baseAmt + valetAmt
           mobileNumber: vehicle['mobileNumber'] ?? '',
-          vendorId: vehicle['vendorId'] ?? widget.vendorid,
+          vendorId: vehicle['vendorId'] ?? vehicle['vendorid'] ?? widget.vendorid,
           bookType: vehicle['bookType'] ?? '',
           sts: vehicle['sts'] ?? '',
           preCalculatedDuration: durationForReceipt,
@@ -827,11 +880,7 @@ class _vSearchScreenState extends State<vSearchScreen>
         }
       }
 
-      await _performQuickExit(
-        vehicle,
-        currentAmount,
-        manageLoading: false,
-      );
+      await _performQuickExit(vehicle, currentAmount, manageLoading: false);
 
       final now = DateTime.now();
       final exitDate = DateFormat('dd-MM-yyyy').format(now);
@@ -853,7 +902,7 @@ class _vSearchScreenState extends State<vSearchScreen>
           receiptSts: vehicle['sts'] ?? '',
           appliedValetAmount: 0.0, // currentAmount already includes valet
           instantParkingReceipt: true,
-          vendorId: vehicle['vendorId'] ?? widget.vendorid,
+          vendorId: vehicle['vendorId'] ?? vehicle['vendorid'] ?? widget.vendorid,
           bookType: vehicle['bookType'] ?? '',
           isPrintAndExit: true,
           exitDate: exitDate,
@@ -971,11 +1020,15 @@ class _vSearchScreenState extends State<vSearchScreen>
           GlobalRecentExits.exitedBookingIds.add(bookingId);
           await LocalDbService.markBookingCompletedOffline(
             bookingId,
-            amount: double.tryParse(requestBody['totalamout']?.toString() ?? requestBody['amount']?.toString() ?? '0') ?? parkingCharge,
+            amount:
+                double.tryParse(
+                  requestBody['totalamout']?.toString() ??
+                      requestBody['amount']?.toString() ??
+                      '0',
+                ) ??
+                parkingCharge,
             paymentMode: paymentMode,
           );
-          // Auto-open barrier on exit if enabled
-          UsbRelayService.autoOpenIfEnabled(event: 'exit');
           if (mounted) {
             ScaffoldMessenger.of(context).showSnackBar(
               SnackBar(
@@ -983,6 +1036,12 @@ class _vSearchScreenState extends State<vSearchScreen>
               ),
             );
           }
+          // Trigger Matrix COSEC / Bluetooth relay barrier to open
+          BarrierService().openBarrier(context: context);
+          BluetoothRelayService().triggerOpenGate(
+            context: context,
+            showToast: true,
+          );
         } else {
           String errMsg = 'Failed to exit vehicle (${response.statusCode})';
           try {
@@ -991,43 +1050,13 @@ class _vSearchScreenState extends State<vSearchScreen>
           } catch (_) {}
           throw Exception(errMsg);
         }
+      } on SocketException {
+        throw Exception('Network unreachable. Please check your internet connection.');
+      } on TimeoutException {
+        throw Exception('Exit request timed out. Please check your internet connection.');
       } catch (e) {
-        final isOffline =
-            e.toString().contains('SocketException') ||
-            e.toString().contains('TimeoutException');
-        if (isOffline) {
-          GlobalRecentExits.exitedBookingIds.add(bookingId);
-          // Offline Exit Flow
-          await LocalDbService.addPendingAction({
-            'type': 'EXIT_BOOKING',
-            'offline_id': bookingId,
-            'payload': {'bookingId': bookingId, ...requestBody},
-          });
-          await LocalDbService.markBookingCompletedOffline(
-            bookingId,
-            amount: double.tryParse(
-              requestBody['totalamout']?.toString() ??
-                  requestBody['amount']?.toString() ??
-                  '0',
-            ),
-            paymentMode: paymentMode,
-          );
-          // Auto-open barrier on exit if enabled
-          UsbRelayService.autoOpenIfEnabled(event: 'exit');
-
-          if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(
-                content: Text(
-                  'Vehicle exited offline ($paymentMode)! Will sync later.',
-                ),
-              ),
-            );
-          }
-        } else {
-          print('Error in _performQuickExit: $e');
-          rethrow;
-        }
+        print('Error in _performQuickExit: $e');
+        rethrow;
       }
     } catch (e) {
       if (!e.toString().contains('SocketException') &&
@@ -1042,7 +1071,10 @@ class _vSearchScreenState extends State<vSearchScreen>
     }
   }
 
-  List<Map<String, dynamic>> _getFilteredListForTab(int tabIndex, String query) {
+  List<Map<String, dynamic>> _getFilteredListForTab(
+    int tabIndex,
+    String query,
+  ) {
     final lowerQuery = query.trim().toLowerCase();
     return allVendors.where((v) {
       final bId = v['_id']?.toString() ?? v['id']?.toString() ?? '';
@@ -1065,9 +1097,10 @@ class _vSearchScreenState extends State<vSearchScreen>
             return false;
           }
         } else {
-          bool isParked = (status == 'PARKED' ||
-              status == 'BOOKED' ||
-              v['status'].toString().toLowerCase() == 'parked');
+          bool isParked =
+              (status == 'PARKED' ||
+                  status == 'BOOKED' ||
+                  v['status'].toString().toLowerCase() == 'parked');
           if (!isParked) return false;
         }
       } else {
@@ -1076,7 +1109,8 @@ class _vSearchScreenState extends State<vSearchScreen>
           return false;
         }
 
-        bool isFinished = (status == 'COMPLETED') || isRecentlyExited || hasExitDate;
+        bool isFinished =
+            (status == 'COMPLETED') || isRecentlyExited || hasExitDate;
         if (!isFinished) return false;
 
         // Strictly only show today's completed bookings
@@ -1306,6 +1340,36 @@ class _vSearchScreenState extends State<vSearchScreen>
             ),
           ),
         ),
+        actions: [
+          IconButton(
+            tooltip: 'Open Barrier (Long press for settings)',
+            onPressed: () async {
+              final matrixConfig = await BarrierService().getConfig();
+              final btDevice = await BluetoothRelayService().getSavedDevice();
+
+              if (!matrixConfig.isConfigured && btDevice == null) {
+                if (context.mounted) {
+                  MatrixBarrierSettingsDialog.show(context);
+                }
+                return;
+              }
+
+              if (matrixConfig.isConfigured) {
+                await BarrierService().openBarrier(
+                  context: context,
+                  showFeedback: true,
+                );
+              }
+              if (btDevice != null) {
+                await BluetoothRelayService().triggerOpenGate(
+                  context: context,
+                  showToast: !matrixConfig.isConfigured,
+                );
+              }
+            },
+            icon: Icon(Icons.sensor_door, color: ColorUtils.primarycolor()),
+          ),
+        ],
       ),
       body: SafeArea(
         child: Padding(
@@ -1379,8 +1443,7 @@ class _vSearchScreenState extends State<vSearchScreen>
           padding: const EdgeInsets.only(top: 15),
           itemCount: list.length,
           separatorBuilder:
-              (context, index) =>
-                  SizedBox(height: tabIndex == 1 ? 10 : 8),
+              (context, index) => SizedBox(height: tabIndex == 1 ? 10 : 8),
           itemBuilder: (context, index) {
             final vehicle = list[index];
             final String rowBookingId =
@@ -1574,7 +1637,10 @@ class _vSearchScreenState extends State<vSearchScreen>
                                                               seconds: 10,
                                                             ),
                                                           );
-                                                      if (currentAmount.isEmpty || currentAmount == '0') {
+                                                      if (currentAmount
+                                                              .isEmpty ||
+                                                          currentAmount ==
+                                                              '0') {
                                                         currentAmount =
                                                             vehicle['amount']
                                                                 ?.toString() ??
@@ -1616,12 +1682,19 @@ class _vSearchScreenState extends State<vSearchScreen>
                                                           vehicle['personName'] ??
                                                           '',
                                                       valetCharge:
-                                                          double.tryParse(
-                                                            vehicle['valetCharge']
-                                                                    ?.toString() ??
-                                                                '0',
-                                                          ) ??
-                                                          0.0,
+                                                          isPassOrSubscriptionSts(
+                                                                vehicle['sts']
+                                                                    ?.toString(),
+                                                                vehicle['bookType']
+                                                                    ?.toString(),
+                                                              )
+                                                              ? 0.0
+                                                              : (double.tryParse(
+                                                                    vehicle['valetCharge']
+                                                                            ?.toString() ??
+                                                                        '0',
+                                                                  ) ??
+                                                                  0.0),
                                                       mobileNumber:
                                                           vehicle['mobileNumber'] ??
                                                           '',
@@ -2102,7 +2175,10 @@ class _vSearchScreenState extends State<vSearchScreen>
                                                               seconds: 10,
                                                             ),
                                                           );
-                                                      if (currentAmount.isEmpty || currentAmount == '0') {
+                                                      if (currentAmount
+                                                              .isEmpty ||
+                                                          currentAmount ==
+                                                              '0') {
                                                         currentAmount =
                                                             vehicle['amount']
                                                                 ?.toString() ??
@@ -2143,12 +2219,19 @@ class _vSearchScreenState extends State<vSearchScreen>
                                                           vehicle['personName'] ??
                                                           '',
                                                       valetCharge:
-                                                          double.tryParse(
-                                                            vehicle['valetCharge']
-                                                                    ?.toString() ??
-                                                                '0',
-                                                          ) ??
-                                                          0.0,
+                                                          isPassOrSubscriptionSts(
+                                                                vehicle['sts']
+                                                                    ?.toString(),
+                                                                vehicle['bookType']
+                                                                    ?.toString(),
+                                                              )
+                                                              ? 0.0
+                                                              : (double.tryParse(
+                                                                    vehicle['valetCharge']
+                                                                            ?.toString() ??
+                                                                        '0',
+                                                                  ) ??
+                                                                  0.0),
                                                       mobileNumber:
                                                           vehicle['mobileNumber'] ??
                                                           '',

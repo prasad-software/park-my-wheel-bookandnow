@@ -1,5 +1,7 @@
+import 'dart:io';
 import 'dart:convert';
 import 'package:connectivity_plus/connectivity_plus.dart';
+import 'package:mywheels/utils/offline_alert_helper.dart';
 import 'package:mywheels/services/local_db_service.dart';
 import 'dart:async';
 import 'dart:math';
@@ -22,6 +24,7 @@ import 'package:mywheels/auth/vendor/vendorbottomnav/thirdpage.dart';
 import 'package:pretty_qr_code/pretty_qr_code.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:mywheels/auth/vendor/booking_ticket_dialog.dart';
+import 'package:mywheels/utils/sts_utils.dart';
 
 import '../customer/dummypages/drawermyspace.dart' hide ParkingEntry;
 import '../customer/dummypages/myspaceeditslotchargesamenties.dart'
@@ -30,7 +33,8 @@ import 'package:mywheels/auth/vendor/vendorcreatebooking.dart';
 import 'bookings.dart';
 import 'menusscreen.dart';
 import 'package:mywheels/auth/vendor/paytimeamount.dart';
-import 'package:mywheels/auth/vendor/vendorcreatebooking.dart';
+import 'package:mywheels/services/barrier_service.dart';
+import 'package:mywheels/services/bluetooth_relay_service.dart';
 
 final RouteObserver<PageRoute> routeObserver = RouteObserver<PageRoute>();
 
@@ -1513,17 +1517,20 @@ class _BookingDetailsPageState extends State<BookingDetailsPage> {
                                                 ),
                                                 child: InkWell(
                                                   onTap: () {
-                                                    if (bookingDetails != null) {
+                                                    if (bookingDetails !=
+                                                        null) {
                                                       BookingTicketDialog.showForMap(
                                                         context,
                                                         bookingDetails!,
-                                                        vendorId: widget.vendorid,
+                                                        vendorId:
+                                                            widget.vendorid,
                                                       );
                                                     }
                                                   },
-                                                  borderRadius: const BorderRadius.all(
-                                                    Radius.circular(20),
-                                                  ),
+                                                  borderRadius:
+                                                      const BorderRadius.all(
+                                                        Radius.circular(20),
+                                                      ),
                                                   child: Container(
                                                     height: 40,
                                                     width: 40,
@@ -1927,12 +1934,21 @@ class _BookingDetailsPageState extends State<BookingDetailsPage> {
                                             bookingDetails!['personName'] ??
                                             '',
                                         valetCharge:
-                                            double.tryParse(
-                                              bookingDetails!['valetCharge']
-                                                      ?.toString() ??
-                                                  '0',
-                                            ) ??
-                                            0.0,
+                                            isPassOrSubscriptionSts(
+                                                  bookingDetails!['sts']
+                                                      ?.toString(),
+                                                  bookingDetails!['bookingType']
+                                                          ?.toString() ??
+                                                      bookingDetails!['bookType']
+                                                          ?.toString(),
+                                                )
+                                                ? 0.0
+                                                : (double.tryParse(
+                                                      bookingDetails!['valetCharge']
+                                                              ?.toString() ??
+                                                          '0',
+                                                    ) ??
+                                                    0.0),
                                         mobileNumber:
                                             bookingDetails!['mobileNumber'] ??
                                             '',
@@ -2429,62 +2445,61 @@ class _BookingDetailsPageState extends State<BookingDetailsPage> {
       int ceilHours = totalHours.ceil();
       if (ceilHours < 1) ceilHours = 1;
 
-      final apiUrl = '${ApiConfig.baseUrl}vendor/details/$vendorId';
-      final cached = LocalDbService.getCachedApiResponse(apiUrl);
-      List<dynamic> charges = [];
-      if (cached != null && cached is Map) {
-        if (vehicleType.toLowerCase() == 'car')
-          charges = cached['cartemp'] ?? [];
-        else if (vehicleType.toLowerCase() == 'bike')
-          charges = cached['biketemp'] ?? [];
-        else
-          charges = cached['otherstemp'] ?? [];
-      }
-      if (charges.isEmpty) return vehicle['amount']?.toString() ?? '0';
+      final localInit = LocalDbService.getLocalInitialCharge(
+        vendorId: vendorId,
+        category: vehicleType,
+      );
+      final localAdd = LocalDbService.getLocalAdditionalCharge(
+        vendorId: vendorId,
+        category: vehicleType,
+      );
 
-      double calculatedAmt = 0.0;
-      if (ceilHours <= 1) {
-        final firstHour = charges.firstWhere(
-          (c) =>
-              c is Map &&
-              c['type'].toString().toLowerCase().trim().contains('0 to 1'),
-          orElse: () => null,
-        );
-        calculatedAmt =
-            firstHour != null
-                ? (double.tryParse(firstHour['amount'].toString()) ?? 0.0)
+      double baseAmt =
+          (localInit != null && localInit['amount'] != null)
+              ? (localInit['amount'] as num).toDouble()
+              : (double.tryParse(vehicle['amount']?.toString() ?? '0') ?? 0.0);
+      int initialHours =
+          (localInit != null && localInit['initialHours'] != null)
+              ? (localInit['initialHours'] as num).toInt()
+              : 1;
+
+      if (ceilHours <= initialHours) {
+        return baseAmt.toStringAsFixed(2);
+      }
+
+      double calculatedAmt = baseAmt;
+      int remainingHours = ceilHours - initialHours;
+      if (remainingHours > 0) {
+        double addRate =
+            (localAdd != null && localAdd['amount'] != null)
+                ? (localAdd['amount'] as num).toDouble()
                 : 0.0;
-      } else {
-        final firstHour = charges.firstWhere(
-          (c) =>
-              c is Map &&
-              c['type'].toString().toLowerCase().trim().contains('0 to 1'),
-          orElse: () => null,
-        );
-        calculatedAmt =
-            firstHour != null
-                ? (double.tryParse(firstHour['amount'].toString()) ?? 0.0)
-                : 0.0;
-        final remainingHours = ceilHours - 1;
-        if (remainingHours > 0) {
-          final addCharge = charges.firstWhere(
-            (c) =>
-                c is Map &&
-                c['type'].toString().toLowerCase().trim().contains(
-                  'additional',
-                ),
-            orElse: () => null,
-          );
-          if (addCharge != null) {
-            final addMatch = RegExp(
-              r'additional (\d+)',
-            ).firstMatch(addCharge['type'].toString().toLowerCase().trim());
-            int addHours = addMatch != null ? int.parse(addMatch.group(1)!) : 1;
-            double addAmt =
-                double.tryParse(addCharge['amount'].toString()) ?? 0.0;
-            int periods = (remainingHours / addHours).ceil();
-            calculatedAmt += (addAmt * periods);
+        int addBlock =
+            (localAdd != null && localAdd['blockHours'] != null)
+                ? (localAdd['blockHours'] as num).toInt()
+                : 1;
+
+        // Fallback to legacy cache if localAdd not found
+        if (addRate <= 0.0) {
+          final apiUrl = '${ApiConfig.baseUrl}vendor/details/$vendorId';
+          final cached = LocalDbService.getCachedApiResponse(apiUrl);
+          if (cached != null && cached is Map) {
+            final dynamic fallbackAmt =
+                vehicleType.toLowerCase() == 'car'
+                    ? cached['cartemp']
+                    : (vehicleType.toLowerCase() == 'bike'
+                        ? cached['biketemp']
+                        : cached['otherstemp']);
+            if (fallbackAmt != null) {
+              addRate = double.tryParse(fallbackAmt.toString()) ?? 0.0;
+            }
           }
+        }
+
+        if (addBlock <= 0) addBlock = 1;
+        if (addRate > 0) {
+          int periods = (remainingHours / addBlock).ceil();
+          calculatedAmt += (addRate * periods);
         }
       }
       return calculatedAmt.toStringAsFixed(2);
@@ -2513,6 +2528,15 @@ class _BookingDetailsPageState extends State<BookingDetailsPage> {
 
       final amountVal = double.tryParse(amountStr.trim()) ?? 0.0;
       if (!mounted) return;
+
+      // Strictly block exit when offline and notify the operator
+      if (!await OfflineAlertHelper.checkOnlineAndNotify(
+        context,
+        actionName: 'exit vehicle and complete parking',
+      )) {
+        setState(() => _isCheckingExit = false);
+        return;
+      }
 
       if (amountVal <= 0) {
         setState(() => _isCheckingExit = false);
@@ -2566,6 +2590,23 @@ class _BookingDetailsPageState extends State<BookingDetailsPage> {
                     cartype: vehicle['carType']?.toString() ?? '',
                     vendorid: widget.vendorid,
                     bookType: vehicle['bookingType']?.toString() ?? '',
+                    isValet:
+                        !isPassOrSubscriptionSts(
+                          vehicle['sts']?.toString(),
+                          vehicle['bookingType']?.toString() ??
+                              vehicle['bookType']?.toString(),
+                        ) &&
+                        (vehicle['isValet'] == true ||
+                            vehicle['isValet']?.toString().toLowerCase() ==
+                                'true'),
+                    valetCharge:
+                        isPassOrSubscriptionSts(
+                              vehicle['sts']?.toString(),
+                              vehicle['bookingType']?.toString() ??
+                                  vehicle['bookType']?.toString(),
+                            )
+                            ? '0'
+                            : (vehicle['valetCharge']?.toString() ?? '0'),
                     goToBookingOnExit: !widget.isFromNewBooking,
                     onExitSuccess:
                         widget.isFromNewBooking
@@ -2600,6 +2641,14 @@ class _BookingDetailsPageState extends State<BookingDetailsPage> {
       return;
     }
 
+    // Strictly block exit when offline and notify the operator
+    if (!await OfflineAlertHelper.checkOnlineAndNotify(
+      context,
+      actionName: 'exit vehicle and complete parking',
+    )) {
+      return;
+    }
+
     _setExiting(true);
     try {
       String currentAmount;
@@ -2619,15 +2668,36 @@ class _BookingDetailsPageState extends State<BookingDetailsPage> {
       if (baseAmt <= 0) {
         baseAmt = double.tryParse(_getOfflineAmount(vehicle)) ?? 0.0;
       }
-      final double valetAmt = (vehicle['isValet'] == true ||
-              vehicle['isValet'] == 'true' ||
-              (double.tryParse(vehicle['valetCharge']?.toString() ?? '0') ?? 0.0) > 0)
-          ? (double.tryParse(vehicle['valetCharge']?.toString() ?? '0') ?? 0.0)
-          : 0.0;
-      final double finalTotal = baseAmt + valetAmt;
-      currentAmount = (finalTotal == finalTotal.roundToDouble())
-          ? finalTotal.round().toString()
-          : finalTotal.toStringAsFixed(2);
+      final String vSts = vehicle['sts']?.toString() ?? '';
+      final String vBookType =
+          vehicle['bookingType']?.toString() ??
+          vehicle['bookType']?.toString() ??
+          '';
+      final bool isExcludedPlan = isPassOrSubscriptionSts(vSts, vBookType);
+      final double valetAmt =
+          (!isExcludedPlan &&
+                  (vehicle['isValet'] == true ||
+                      vehicle['isValet'] == 'true' ||
+                      (double.tryParse(
+                                vehicle['valetCharge']?.toString() ?? '0',
+                              ) ??
+                              0.0) >
+                          0))
+              ? (double.tryParse(vehicle['valetCharge']?.toString() ?? '0') ??
+                  0.0)
+              : 0.0;
+      double finalTotal = baseAmt + valetAmt;
+      finalTotal = UniversalPrintHelper.applyCeilingCap(
+        amount: finalTotal,
+        vendorId: vehicle['vendorId']?.toString() ?? widget.vendorid,
+        vehicleType: vehicle['vehicleType'] ?? '',
+        sts: vSts,
+        bookType: vBookType,
+      );
+      currentAmount =
+          (finalTotal == finalTotal.roundToDouble())
+              ? finalTotal.round().toString()
+              : finalTotal.toStringAsFixed(2);
 
       if (!mounted) return;
       try {
@@ -2647,7 +2717,8 @@ class _BookingDetailsPageState extends State<BookingDetailsPage> {
           parkingTime: vehicle['parkingTime'] ?? '',
           amount: currentAmount,
           personName: vehicle['userName'] ?? vehicle['personName'] ?? '',
-          valetCharge: null, // currentAmount already includes baseAmt + valetAmt
+          valetCharge:
+              null, // currentAmount already includes baseAmt + valetAmt
           mobileNumber: vehicle['mobileNumber'] ?? '',
           vendorId: vehicle['vendorId']?.toString() ?? widget.vendorid,
           bookType: vehicle['bookingType'] ?? vehicle['bookType'] ?? '',
@@ -2674,7 +2745,8 @@ class _BookingDetailsPageState extends State<BookingDetailsPage> {
         await BookingTicketDialog.show(
           context: context,
           vendorName: vehicle['vendorName'] ?? '',
-          bookingId: vehicle['_id']?.toString() ?? vehicle['id']?.toString() ?? '',
+          bookingId:
+              vehicle['_id']?.toString() ?? vehicle['id']?.toString() ?? '',
           invoiceId: vehicle['invoiceId'] ?? vehicle['invoiceid'],
           vehicleType: vehicle['vehicleType'] ?? '',
           vehicleNumber: vehicle['vehicleNumber'] ?? '',
@@ -2781,31 +2853,18 @@ class _BookingDetailsPageState extends State<BookingDetailsPage> {
           connectivityResult.isNotEmpty &&
           connectivityResult.first != ConnectivityResult.none;
 
-      http.Response response;
       if (!isOnline) {
-        await LocalDbService.addPendingAction({
-          'type': 'EXIT_BOOKING',
-          'payload': {
-            'bookingId': bookingId,
-            'amount': parkingCharge,
-            'hour': formattedDuration,
-            'paymentMode': selectedPaymentMode,
-          },
-        });
-        await LocalDbService.markBookingCompletedOffline(
-          bookingId,
-          amount:
-              requestBody['totalamout'] != null
-                  ? (double.tryParse(requestBody['totalamout'].toString()) ??
-                      parkingCharge)
-                  : parkingCharge,
-          paymentMode: selectedPaymentMode,
-        );
-        response = http.Response(
-          '{"success": true, "message": "Offline: Vehicle exited successfully"}',
-          200,
-        );
-      } else {
+        if (mounted) {
+          await OfflineAlertHelper.checkOnlineAndNotify(
+            context,
+            actionName: 'exit vehicle and complete parking',
+          );
+        }
+        return;
+      }
+
+      http.Response response;
+      try {
         response = await http
             .put(
               url,
@@ -2813,19 +2872,53 @@ class _BookingDetailsPageState extends State<BookingDetailsPage> {
               body: jsonEncode(requestBody),
             )
             .timeout(_exitApiTimeout);
+      } on SocketException {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('Network error: Cannot exit vehicle while offline.'),
+              backgroundColor: Colors.red,
+            ),
+          );
+        }
+        return;
+      } on TimeoutException {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('Exit request timed out. Please check your internet connection.'),
+              backgroundColor: Colors.red,
+            ),
+          );
+        }
+        return;
       }
 
       if (response.statusCode == 200) {
         GlobalRecentExits.exitedBookingIds.add(bookingId);
         await LocalDbService.markBookingCompletedOffline(
           bookingId,
-          amount: double.tryParse(requestBody['totalamout']?.toString() ?? requestBody['amount']?.toString() ?? '0') ?? parkingCharge,
+          amount:
+              double.tryParse(
+                requestBody['totalamout']?.toString() ??
+                    requestBody['amount']?.toString() ??
+                    '0',
+              ) ??
+              parkingCharge,
           paymentMode: selectedPaymentMode,
+        );
+        // Trigger Matrix COSEC / Bluetooth relay barrier to open
+        BarrierService().openBarrier(context: context);
+        BluetoothRelayService().triggerOpenGate(
+          context: context,
+          showToast: true,
         );
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
-              content: Text('Vehicle exited successfully ($selectedPaymentMode)!'),
+              content: Text(
+                'Vehicle exited successfully ($selectedPaymentMode)!',
+              ),
             ),
           );
           _fetchBookingDetails(); // Refresh details

@@ -28,6 +28,8 @@ import 'menus/bookingtransaction.dart';
 import 'menus/vendorpayments.dart';
 import 'menusscreen.dart';
 import 'myaccount.dart';
+import 'barrier_settings_dialog.dart';
+import 'matrix_barrier_settings_dialog.dart';
 
 
 
@@ -442,7 +444,26 @@ class _menuPageState extends State<listmenu> {
 
 
                   // Manage Parking Area Card with Arrow icon and circular right border
+                  _buildListTile(
+                    context,
+                    Icons.settings_remote,
+                    'Barrier / Gate Control',
+                    'Configure Bluetooth boom barrier relay',
+                    onTap: () {
+                      BarrierSettingsDialog.show(context);
+                    },
+                  ),
 
+
+                  _buildListTile(
+                    context,
+                    Icons.sensor_door,
+                    'Matrix Barrier Settings',
+                    'Configure Matrix COSEC Device API & Open Barrier',
+                    onTap: () {
+                      MatrixBarrierSettingsDialog.show(context);
+                    },
+                  ),
 
                   // Help & Support Card with Arrow icon and circular right border
                   _buildListTile(

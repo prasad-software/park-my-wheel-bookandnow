@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'package:hive_flutter/hive_flutter.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:mywheels/config/authconfig.dart';
 
 class GlobalRecentExits {
@@ -11,6 +12,10 @@ class LocalDbService {
   static const String cachedBookingsBoxName = 'cached_bookings_box';
   static const String pendingSyncBoxName = 'pending_sync_box';
   static const String idMappingBoxName = 'id_mapping_box';
+  static const String chargesBoxName = 'vendor_charges_box';
+
+  static SharedPreferences? _prefs;
+  static final Map<String, Map<String, dynamic>> _inMemoryCharges = {};
 
   static Future<void> init() async {
     await Hive.initFlutter();
@@ -18,6 +23,441 @@ class LocalDbService {
     await Hive.openBox(cachedBookingsBoxName);
     await Hive.openBox(pendingSyncBoxName);
     await Hive.openBox(idMappingBoxName);
+    await Hive.openBox(chargesBoxName);
+    try {
+      _prefs = await SharedPreferences.getInstance();
+    } catch (_) {}
+  }
+
+  static Box _getChargesBox() {
+    if (Hive.isBoxOpen(chargesBoxName)) {
+      return Hive.box(chargesBoxName);
+    }
+    return Hive.box(apiCacheBoxName);
+  }
+
+  static String _normalizeCategory(String category) {
+    final c = category.trim().toLowerCase();
+    if (c.contains('bike') || c.contains('two') || c.contains('2'))
+      return 'bike';
+    if (c.contains('other')) return 'others';
+    return 'car';
+  }
+
+  /// Saves an additional parking charge locally (e.g. Type: "Additional 1 hour", Amount: 30).
+  static Future<void> saveLocalAdditionalCharge({
+    required String vendorId,
+    required String category,
+    required String type,
+    required double amount,
+    int blockHours = 1,
+  }) async {
+    final box = _getChargesBox();
+    final normCat = _normalizeCategory(category);
+    final vId = vendorId.trim();
+    final data = {
+      'type': type,
+      'amount': amount,
+      'blockHours': blockHours < 1 ? 1 : blockHours,
+      'category': normCat,
+      'vendorId': vId,
+      'updatedAt': DateTime.now().toIso8601String(),
+    };
+    final encoded = jsonEncode(data);
+
+    // 1. In-memory cache
+    if (vId.isNotEmpty) {
+      _inMemoryCharges['add_charge_${vId}_$normCat'] = data;
+    }
+    _inMemoryCharges['add_charge_$normCat'] = data;
+
+    // 2. Hive box
+    if (vId.isNotEmpty) {
+      await box.put('add_charge_${vId}_$normCat', encoded);
+    }
+    await box.put('add_charge_$normCat', encoded);
+
+    // 3. SharedPreferences mirror
+    if (_prefs != null) {
+      if (vId.isNotEmpty) {
+        await _prefs?.setString('add_charge_${vId}_$normCat', encoded);
+      }
+      await _prefs?.setString('add_charge_$normCat', encoded);
+    }
+  }
+
+  /// Retrieves the locally saved additional parking charge for a vendor and vehicle category.
+  static Map<String, dynamic>? getLocalAdditionalCharge({
+    required String vendorId,
+    required String category,
+  }) {
+    final normCat = _normalizeCategory(category);
+    final vId = vendorId.trim();
+
+    // 1. Try In-memory cache
+    if (vId.isNotEmpty &&
+        _inMemoryCharges.containsKey('add_charge_${vId}_$normCat')) {
+      return _inMemoryCharges['add_charge_${vId}_$normCat'];
+    }
+    if (_inMemoryCharges.containsKey('add_charge_$normCat')) {
+      return _inMemoryCharges['add_charge_$normCat'];
+    }
+
+    // 2. Try Hive box
+    final box = _getChargesBox();
+    if (vId.isNotEmpty) {
+      final raw = box.get('add_charge_${vId}_$normCat');
+      if (raw != null) {
+        try {
+          final res = jsonDecode(raw.toString()) as Map<String, dynamic>;
+          _inMemoryCharges['add_charge_${vId}_$normCat'] = res;
+          return res;
+        } catch (_) {}
+      }
+    }
+    final rawFallback = box.get('add_charge_$normCat');
+    if (rawFallback != null) {
+      try {
+        final res = jsonDecode(rawFallback.toString()) as Map<String, dynamic>;
+        _inMemoryCharges['add_charge_$normCat'] = res;
+        return res;
+      } catch (_) {}
+    }
+
+    // 3. Try SharedPreferences
+    if (_prefs != null) {
+      if (vId.isNotEmpty) {
+        final spRaw = _prefs?.getString('add_charge_${vId}_$normCat');
+        if (spRaw != null) {
+          try {
+            final res = jsonDecode(spRaw) as Map<String, dynamic>;
+            _inMemoryCharges['add_charge_${vId}_$normCat'] = res;
+            return res;
+          } catch (_) {}
+        }
+      }
+      final spRawFallback = _prefs?.getString('add_charge_$normCat');
+      if (spRawFallback != null) {
+        try {
+          final res = jsonDecode(spRawFallback) as Map<String, dynamic>;
+          _inMemoryCharges['add_charge_$normCat'] = res;
+          return res;
+        } catch (_) {}
+      }
+    }
+
+    return null;
+  }
+
+  /// Saves an initial/minimum parking charge locally (e.g. Type: "0 to 1 hour", Amount: 30).
+  static Future<void> saveLocalInitialCharge({
+    required String vendorId,
+    required String category,
+    required String type,
+    required double amount,
+    int initialHours = 1,
+  }) async {
+    final box = _getChargesBox();
+    final normCat = _normalizeCategory(category);
+    final vId = vendorId.trim();
+    final data = {
+      'type': type,
+      'amount': amount,
+      'initialHours': initialHours < 1 ? 1 : initialHours,
+      'category': normCat,
+      'vendorId': vId,
+      'updatedAt': DateTime.now().toIso8601String(),
+    };
+    final encoded = jsonEncode(data);
+
+    // 1. In-memory cache
+    if (vId.isNotEmpty) {
+      _inMemoryCharges['init_charge_${vId}_$normCat'] = data;
+    }
+    _inMemoryCharges['init_charge_$normCat'] = data;
+
+    // 2. Hive box
+    if (vId.isNotEmpty) {
+      await box.put('init_charge_${vId}_$normCat', encoded);
+    }
+    await box.put('init_charge_$normCat', encoded);
+
+    // 3. SharedPreferences mirror
+    if (_prefs != null) {
+      if (vId.isNotEmpty) {
+        await _prefs?.setString('init_charge_${vId}_$normCat', encoded);
+      }
+      await _prefs?.setString('init_charge_$normCat', encoded);
+    }
+  }
+
+  /// Retrieves the locally saved initial parking charge for a vendor and vehicle category.
+  static Map<String, dynamic>? getLocalInitialCharge({
+    required String vendorId,
+    required String category,
+  }) {
+    final normCat = _normalizeCategory(category);
+    final vId = vendorId.trim();
+
+    // 1. Try In-memory cache
+    if (vId.isNotEmpty &&
+        _inMemoryCharges.containsKey('init_charge_${vId}_$normCat')) {
+      return _inMemoryCharges['init_charge_${vId}_$normCat'];
+    }
+    if (_inMemoryCharges.containsKey('init_charge_$normCat')) {
+      return _inMemoryCharges['init_charge_$normCat'];
+    }
+
+    // 2. Try Hive box
+    final box = _getChargesBox();
+    if (vId.isNotEmpty) {
+      final raw = box.get('init_charge_${vId}_$normCat');
+      if (raw != null) {
+        try {
+          final res = jsonDecode(raw.toString()) as Map<String, dynamic>;
+          _inMemoryCharges['init_charge_${vId}_$normCat'] = res;
+          return res;
+        } catch (_) {}
+      }
+    }
+    final rawFallback = box.get('init_charge_$normCat');
+    if (rawFallback != null) {
+      try {
+        final res = jsonDecode(rawFallback.toString()) as Map<String, dynamic>;
+        _inMemoryCharges['init_charge_$normCat'] = res;
+        return res;
+      } catch (_) {}
+    }
+
+    // 3. Try SharedPreferences
+    if (_prefs != null) {
+      if (vId.isNotEmpty) {
+        final spRaw = _prefs?.getString('init_charge_${vId}_$normCat');
+        if (spRaw != null) {
+          try {
+            final res = jsonDecode(spRaw) as Map<String, dynamic>;
+            _inMemoryCharges['init_charge_${vId}_$normCat'] = res;
+            return res;
+          } catch (_) {}
+        }
+      }
+      final spRawFallback = _prefs?.getString('init_charge_$normCat');
+      if (spRawFallback != null) {
+        try {
+          final res = jsonDecode(spRawFallback) as Map<String, dynamic>;
+          _inMemoryCharges['init_charge_$normCat'] = res;
+          return res;
+        } catch (_) {}
+      }
+    }
+
+    return null;
+  }
+
+  /// Auto-syncs and persists all charges from any raw charges list into local storage.
+  static void syncVendorChargesFromList({
+    required String vendorId,
+    required List<dynamic> chargesList,
+  }) {
+    for (var item in chargesList) {
+      try {
+        if (item is! Map) continue;
+        final type = item['type']?.toString() ?? '';
+        final amount =
+            double.tryParse(item['amount']?.toString() ?? '0') ?? 0.0;
+        if (amount <= 0 && !type.toLowerCase().contains('free')) continue;
+
+        final chargeId = (item['chargeid']?.toString() ?? '').toUpperCase();
+        final category = (item['category']?.toString() ?? '').toLowerCase();
+
+        String cat = 'car';
+        if (chargeId == 'E' ||
+            chargeId == 'F' ||
+            chargeId == 'G' ||
+            chargeId == 'H' ||
+            category.contains('bike')) {
+          cat = 'bike';
+        } else if (chargeId == 'I' ||
+            chargeId == 'J' ||
+            chargeId == 'K' ||
+            chargeId == 'L' ||
+            category.contains('other')) {
+          cat = 'others';
+        } else {
+          cat = 'car';
+        }
+
+        final lowerType = type.toLowerCase();
+        if (lowerType.contains('additional') && !lowerType.contains('valet')) {
+          final m = RegExp(
+            r'additional\s*(\d+)',
+            caseSensitive: false,
+          ).firstMatch(type);
+          final blockHours = m != null ? (int.tryParse(m.group(1)!) ?? 1) : 1;
+          saveLocalAdditionalCharge(
+            vendorId: vendorId,
+            category: cat,
+            type: type,
+            amount: amount,
+            blockHours: blockHours,
+          );
+        } else if (RegExp(r'0\s*(?:to|-)\s*(\d+)').hasMatch(lowerType)) {
+          final m = RegExp(r'0\s*(?:to|-)\s*(\d+)').firstMatch(lowerType);
+          final initHours = m != null ? (int.tryParse(m.group(1)!) ?? 1) : 1;
+          saveLocalInitialCharge(
+            vendorId: vendorId,
+            category: cat,
+            type: type,
+            amount: amount,
+            initialHours: initHours,
+          );
+        }
+      } catch (_) {}
+    }
+  }
+
+  /// Saves the vendor's maximum daily ceiling caps locally for offline usage.
+  static Future<void> saveVendorCaps({
+    required String vendorId,
+    required double maxBikeAmount,
+    required double maxCarAmount,
+    required double maxOthersAmount,
+  }) async {
+    final box = _getChargesBox();
+    final vId = vendorId.trim();
+    final data = {
+      'maxBikeAmount': maxBikeAmount,
+      'maxCarAmount': maxCarAmount,
+      'maxOthersAmount': maxOthersAmount,
+      'vendorId': vId,
+      'updatedAt': DateTime.now().toIso8601String(),
+    };
+    final encoded = jsonEncode(data);
+
+    if (vId.isNotEmpty) {
+      _inMemoryCharges['vendor_caps_$vId'] = data;
+    }
+    _inMemoryCharges['vendor_caps'] = data;
+
+    if (vId.isNotEmpty) {
+      await box.put('vendor_caps_$vId', encoded);
+    }
+    await box.put('vendor_caps', encoded);
+
+    if (_prefs != null) {
+      if (vId.isNotEmpty) {
+        await _prefs?.setString('vendor_caps_$vId', encoded);
+      }
+      await _prefs?.setString('vendor_caps', encoded);
+    }
+  }
+
+  /// Retrieves the vendor's maximum daily ceiling cap for a vehicle category.
+  static double getVendorMaxCap({
+    required String vendorId,
+    required String vehicleType,
+  }) {
+    final normCat = _normalizeCategory(vehicleType);
+    final vId = vendorId.trim();
+
+    // 1. Try In-memory cache
+    Map<String, dynamic>? capsData;
+    if (vId.isNotEmpty && _inMemoryCharges.containsKey('vendor_caps_$vId')) {
+      capsData = _inMemoryCharges['vendor_caps_$vId'];
+    } else if (_inMemoryCharges.containsKey('vendor_caps')) {
+      capsData = _inMemoryCharges['vendor_caps'];
+    }
+
+    // 2. Try Hive box
+    if (capsData == null) {
+      final box = _getChargesBox();
+      if (vId.isNotEmpty) {
+        final raw = box.get('vendor_caps_$vId');
+        if (raw != null) {
+          try {
+            capsData = jsonDecode(raw.toString()) as Map<String, dynamic>;
+            _inMemoryCharges['vendor_caps_$vId'] = capsData;
+          } catch (_) {}
+        }
+      }
+      if (capsData == null) {
+        final rawFallback = box.get('vendor_caps');
+        if (rawFallback != null) {
+          try {
+            capsData =
+                jsonDecode(rawFallback.toString()) as Map<String, dynamic>;
+            _inMemoryCharges['vendor_caps'] = capsData;
+          } catch (_) {}
+        }
+      }
+    }
+
+    // 3. Try SharedPreferences
+    if (capsData == null && _prefs != null) {
+      if (vId.isNotEmpty) {
+        final spRaw = _prefs?.getString('vendor_caps_$vId');
+        if (spRaw != null) {
+          try {
+            capsData = jsonDecode(spRaw) as Map<String, dynamic>;
+            _inMemoryCharges['vendor_caps_$vId'] = capsData;
+          } catch (_) {}
+        }
+      }
+      if (capsData == null) {
+        final spRawFallback = _prefs?.getString('vendor_caps');
+        if (spRawFallback != null) {
+          try {
+            capsData = jsonDecode(spRawFallback) as Map<String, dynamic>;
+            _inMemoryCharges['vendor_caps'] = capsData;
+          } catch (_) {}
+        }
+      }
+    }
+
+    // 4. Try cached API response for fetch-vendor-data
+    if (capsData == null && vId.isNotEmpty) {
+      try {
+        final cached = getCachedApiResponse(
+          '${ApiConfig.baseUrl}vendor/fetch-vendor-data?id=$vId',
+        );
+        if (cached != null && cached['data'] != null && cached['data'] is Map) {
+          final data = cached['data'] as Map<String, dynamic>;
+          final bike =
+              double.tryParse(data['maxBikeAmount']?.toString() ?? '0') ?? 0.0;
+          final car =
+              double.tryParse(data['maxCarAmount']?.toString() ?? '0') ?? 0.0;
+          final others =
+              double.tryParse(data['maxOthersAmount']?.toString() ?? '0') ??
+              0.0;
+          if (bike > 0 || car > 0 || others > 0) {
+            capsData = {
+              'maxBikeAmount': bike,
+              'maxCarAmount': car,
+              'maxOthersAmount': others,
+              'vendorId': vId,
+            };
+            saveVendorCaps(
+              vendorId: vId,
+              maxBikeAmount: bike,
+              maxCarAmount: car,
+              maxOthersAmount: others,
+            );
+          }
+        }
+      } catch (_) {}
+    }
+
+    if (capsData != null) {
+      if (normCat == 'bike') {
+        return (capsData['maxBikeAmount'] as num?)?.toDouble() ?? 0.0;
+      } else if (normCat == 'car') {
+        return (capsData['maxCarAmount'] as num?)?.toDouble() ?? 0.0;
+      } else {
+        return (capsData['maxOthersAmount'] as num?)?.toDouble() ?? 0.0;
+      }
+    }
+
+    return 0.0;
   }
 
   // Persistent Offline -> Online ID Mapping
@@ -318,11 +758,12 @@ class LocalDbService {
             );
 
             if (index != -1) {
-              final amtStr = (amount != null && amount > 0)
-                  ? ((amount == amount.roundToDouble())
-                      ? amount.round().toString()
-                      : amount.toStringAsFixed(2))
-                  : null;
+              final amtStr =
+                  (amount != null && amount > 0)
+                      ? ((amount == amount.roundToDouble())
+                          ? amount.round().toString()
+                          : amount.toStringAsFixed(2))
+                      : null;
 
               if (keyStr.contains('/onparking')) {
                 targetBooking = Map<String, dynamic>.from(

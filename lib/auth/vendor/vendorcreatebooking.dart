@@ -33,7 +33,11 @@ import 'upi_payment_qr.dart';
 import 'package:pretty_qr_code/pretty_qr_code.dart';
 import 'vendorsearch.dart';
 import 'package:mywheels/services/plutus_smart.dart';
-import 'package:mywheels/services/usb_relay_service.dart';
+import 'package:mywheels/services/bluetooth_relay_service.dart';
+import 'package:mywheels/services/barrier_service.dart';
+import 'package:mywheels/auth/vendor/barrier_settings_dialog.dart';
+import 'package:mywheels/auth/vendor/matrix_barrier_settings_dialog.dart';
+import 'package:mywheels/utils/sts_utils.dart';
 
 class vendorChooseParkingPage extends StatefulWidget {
   final String vendorid;
@@ -59,6 +63,7 @@ class _ChooseParkingPageState extends State<vendorChooseParkingPage> {
   Map<String, dynamic>? _availableSlots;
   String? _defaultVehicleType;
   bool _isCheckingSlots = false;
+  bool _isBarrierOpening = false;
 
   // Toggle states for Book, Print, Exit, and Vehicle Upload buttons
   bool _bookEnabled = true;
@@ -160,14 +165,18 @@ class _ChooseParkingPageState extends State<vendorChooseParkingPage> {
   StreamSubscription<List<ConnectivityResult>>? _connectivitySubscription;
 
   void _initConnectivityMonitoring() {
-    Connectivity().checkConnectivity().then((results) {
-      if (mounted) {
-        setState(() {
-          _isDeviceOnline =
-              results.isNotEmpty && results.first != ConnectivityResult.none;
-        });
-      }
-    }).catchError((_) {});
+    Connectivity()
+        .checkConnectivity()
+        .then((results) {
+          if (mounted) {
+            setState(() {
+              _isDeviceOnline =
+                  results.isNotEmpty &&
+                  results.first != ConnectivityResult.none;
+            });
+          }
+        })
+        .catchError((_) {});
 
     _connectivitySubscription = Connectivity().onConnectivityChanged.listen((
       results,
@@ -179,6 +188,113 @@ class _ChooseParkingPageState extends State<vendorChooseParkingPage> {
         });
       }
     });
+  }
+
+  /// Checks whether device has active internet. If offline, immediately notifies the user
+  /// with a modal dialog and SnackBar, cancels any loading spinners, and returns false.
+  Future<bool> _checkOnlineAndNotify({
+    String actionName = 'create a parking booking',
+  }) async {
+    bool isOnline = _isDeviceOnline;
+    try {
+      final results = await Connectivity().checkConnectivity();
+      isOnline = results.isNotEmpty && results.first != ConnectivityResult.none;
+    } catch (_) {}
+
+    if (!isOnline) {
+      if (mounted) {
+        setState(() {
+          _isDeviceOnline = false;
+          _isLoading = false;
+          _activeLoadingButton = '';
+        });
+
+        // 1. Show Red Alert SnackBar
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Row(
+              children: [
+                const Icon(
+                  Icons.wifi_off_rounded,
+                  color: Colors.white,
+                  size: 20,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    'Offline: Cannot $actionName. Connect to internet.',
+                    style: GoogleFonts.poppins(fontWeight: FontWeight.w600),
+                  ),
+                ),
+              ],
+            ),
+            backgroundColor: Colors.red.shade700,
+            duration: const Duration(seconds: 4),
+          ),
+        );
+
+        // 2. Show Modal Alert Dialog
+        await showDialog(
+          context: context,
+          barrierDismissible: false,
+          builder: (dialogCtx) {
+            return AlertDialog(
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(16),
+              ),
+              title: Row(
+                children: [
+                  Container(
+                    padding: const EdgeInsets.all(8),
+                    decoration: BoxDecoration(
+                      color: Colors.red.shade50,
+                      shape: BoxShape.circle,
+                    ),
+                    child: Icon(
+                      Icons.wifi_off_rounded,
+                      color: Colors.red.shade700,
+                      size: 28,
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Text(
+                      'No Internet Connection',
+                      style: GoogleFonts.poppins(
+                        fontSize: 18,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              content: Text(
+                'Offline booking is disabled.\n\nPlease connect to the internet (Wi-Fi or Mobile Data) to $actionName.',
+                style: GoogleFonts.poppins(fontSize: 14, color: Colors.black87),
+              ),
+              actions: [
+                ElevatedButton(
+                  onPressed: () => Navigator.pop(dialogCtx),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: Colors.red.shade700,
+                    foregroundColor: Colors.white,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                  ),
+                  child: Text(
+                    'OK',
+                    style: GoogleFonts.poppins(fontWeight: FontWeight.w600),
+                  ),
+                ),
+              ],
+            );
+          },
+        );
+      }
+      return false;
+    }
+    return true;
   }
 
   /// Pre-warms HTTP keep-alive socket so booking API calls skip DNS/TLS handshake overhead
@@ -625,6 +741,10 @@ class _ChooseParkingPageState extends State<vendorChooseParkingPage> {
 
         // Check if the 'vendor' object and its 'charges' field exist
         if (data['vendor'] != null && data['vendor']['charges'] != null) {
+          LocalDbService.syncVendorChargesFromList(
+            vendorId: vendorId,
+            chargesList: data['vendor']['charges'],
+          );
           List<ParkingCharge> charges = List<ParkingCharge>.from(
             data['vendor']['charges'].map(
               (item) => ParkingCharge.fromJson(item),
@@ -1405,8 +1525,8 @@ class _ChooseParkingPageState extends State<vendorChooseParkingPage> {
       try {
         final inputImage = InputImage.fromFilePath(photo.path);
         textRecognizer = TextRecognizer(script: TextRecognitionScript.latin);
-        final RecognizedText recognizedText =
-            await textRecognizer!.processImage(inputImage);
+        final RecognizedText recognizedText = await textRecognizer!
+            .processImage(inputImage);
         return _extractVehicleNumberFromRecognizedText(recognizedText);
       } catch (ocrError) {
         debugPrint('OCR error: $ocrError');
@@ -1621,6 +1741,9 @@ class _ChooseParkingPageState extends State<vendorChooseParkingPage> {
   }
 
   void _registerParking() async {
+    if (!await _checkOnlineAndNotify(actionName: 'create a parking booking')) {
+      return;
+    }
     // Determine vehicle type
     String vehicleType;
     switch (_selectedIndex) {
@@ -1796,7 +1919,11 @@ class _ChooseParkingPageState extends State<vendorChooseParkingPage> {
       'valetToken': _valetTokenController.text,
       'valetLocation': _valetLocationController.text,
       'valetDriverId': _selectedValetDriverId ?? '',
-      'isValet': _valetEnabled && _isValetSelected && _isValetUIApplicable(),
+      'isValet':
+          _valetEnabled &&
+          _isValetSelected &&
+          _isValetUIApplicable() &&
+          _isValetChargeApplicable(),
       'valetCharge':
           (_valetEnabled && _isValetSelected && _isValetChargeApplicable())
               ? _getValetChargeAmount().toString()
@@ -1820,8 +1947,6 @@ class _ChooseParkingPageState extends State<vendorChooseParkingPage> {
         ); // Debugging success message
 
         if (responseBody['message'] == 'Booking created successfully') {
-          // Auto-open barrier on entry check-in if enabled
-          UsbRelayService.autoOpenIfEnabled(event: 'entry');
           setState(() {
             _isLoading = false;
             _activeLoadingButton = '';
@@ -1850,6 +1975,12 @@ class _ChooseParkingPageState extends State<vendorChooseParkingPage> {
           if (!mounted) return;
           ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(content: Text('Parking successfully registered!')),
+          );
+          // Trigger Matrix COSEC / Bluetooth relay barrier to open
+          BarrierService().openBarrier(context: context);
+          BluetoothRelayService().triggerOpenGate(
+            context: context,
+            showToast: true,
           );
           _resetFields();
           _preWarmHttpConnection();
@@ -1882,114 +2013,71 @@ class _ChooseParkingPageState extends State<vendorChooseParkingPage> {
 
   /// Sends booking request - uses JSON when no images, multipart when vehicle images are present.
   /// Uses machinecreatebooking for all booking flows. Vehicle images are compressed before add.
+  /// Offline booking is strictly disabled: throws exception if network is unavailable.
   Future<http.Response> _sendBookingRequest(Map<String, dynamic> data) async {
     bool isOnline = _isDeviceOnline;
     if (!isOnline) {
-      final connectivityResult = await (Connectivity().checkConnectivity());
-      isOnline =
-          connectivityResult.isNotEmpty &&
-          connectivityResult.first != ConnectivityResult.none;
+      try {
+        final connectivityResult = await (Connectivity().checkConnectivity());
+        isOnline =
+            connectivityResult.isNotEmpty &&
+            connectivityResult.first != ConnectivityResult.none;
+      } catch (_) {}
     }
 
     if (!isOnline) {
-      // Generate a temp booking ID that looks like the backend online ID (e.g. PMW300920261188)
-      final now = DateTime.now();
-      String msStr = now.millisecondsSinceEpoch.toString();
-      String shortMs =
-          msStr.length > 4 ? msStr.substring(msStr.length - 4) : msStr;
-      String tempId = 'PMW${DateFormat("ddMMyyyy").format(now)}$shortMs';
-
-      // Assign the generated ID into the payload so the backend permanently honors it upon sync
-      data['invoiceid'] = tempId;
-
-      await LocalDbService.addPendingAction({
-        'offline_id': tempId,
-        'type': 'CREATE_BOOKING',
-        'payload': data,
-      });
-
-      // Cache the booking in the dashboard's API cache so it shows in the booking list offline
-      final bookingCacheData = Map<String, dynamic>.from(data);
-      bookingCacheData['_id'] = tempId;
-      bookingCacheData['invoiceid'] = tempId;
-      bookingCacheData['isOffline'] = true;
-      if (_vehicleImages.isNotEmpty) {
-        bookingCacheData['vehicleImages'] =
-            _vehicleImages.map((f) => f.path).toList();
-      }
-
-      final String vehicleType = data['vehicleType'] ?? 'Car';
-      final String vendorId = data['vendorId'] ?? widget.vendorid;
-      final String status = (data['status'] ?? '').toString().toUpperCase();
-
-      // Add to the general booking list cache
-      final generalUrl =
-          '${ApiConfig.baseUrl}vendor/getbookingdata/$vendorId/$vehicleType';
-      await LocalDbService.addOfflineBookingToCache(
-        generalUrl,
-        bookingCacheData,
-      );
-
-      // Add to the appropriate filtered list (onparking or completed)
-      final String filterSuffix =
-          status == 'PARKED' ? 'onparking' : 'completed';
-      final filteredUrl =
-          '${ApiConfig.baseUrl}vendor/getbookingdata/$vendorId/$vehicleType/$filterSuffix';
-      await LocalDbService.addOfflineBookingToCache(
-        filteredUrl,
-        bookingCacheData,
-      );
-
-      return http.Response(
-        jsonEncode({
-          'message': 'Booking created successfully',
-          'bookingId': tempId,
-          'invoiceId': tempId,
-          'data': {'_id': tempId, ...data},
-        }),
-        200,
+      throw Exception(
+        'Offline booking is disabled. Please connect to the internet to create a booking.',
       );
     }
 
     final url = Uri.parse('${ApiConfig.baseUrl}vendor/machinecreatebooking');
-    if (_vehicleImages.isEmpty) {
-      return await _httpClient.post(
-        url,
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': 'Bearer your_token',
-        },
-        body: jsonEncode(data),
-      );
-    }
-    var request = http.MultipartRequest('POST', url);
-    request.headers['Authorization'] = 'Bearer your_token';
-    for (var entry in data.entries) {
-      request.fields[entry.key] = entry.value?.toString() ?? '';
-    }
-    for (int i = 0; i < _vehicleImages.length; i++) {
-      if (i < _vehicleImageBytes.length && _vehicleImageBytes[i].isNotEmpty) {
-        request.files.add(
-          http.MultipartFile.fromBytes(
-            'vehicleImages',
-            _vehicleImageBytes[i],
-            filename: 'vehicle_$i.jpg',
-            contentType: MediaType('image', 'jpeg'),
-          ),
-        );
-      } else {
-        request.files.add(
-          await http.MultipartFile.fromPath(
-            'vehicleImages',
-            _vehicleImages[i].path,
-            filename: 'vehicle_$i.jpg',
-            contentType: MediaType('image', 'jpeg'),
-          ),
-        );
+    try {
+      if (_vehicleImages.isEmpty) {
+        return await _httpClient.post(
+          url,
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': 'Bearer your_token',
+          },
+          body: jsonEncode(data),
+        ).timeout(const Duration(seconds: 15));
       }
+      var request = http.MultipartRequest('POST', url);
+      request.headers['Authorization'] = 'Bearer your_token';
+      for (var entry in data.entries) {
+        request.fields[entry.key] = entry.value?.toString() ?? '';
+      }
+      for (int i = 0; i < _vehicleImages.length; i++) {
+        if (i < _vehicleImageBytes.length && _vehicleImageBytes[i].isNotEmpty) {
+          request.files.add(
+            http.MultipartFile.fromBytes(
+              'vehicleImages',
+              _vehicleImageBytes[i],
+              filename: 'vehicle_$i.jpg',
+              contentType: MediaType('image', 'jpeg'),
+            ),
+          );
+        } else {
+          request.files.add(
+            await http.MultipartFile.fromPath(
+              'vehicleImages',
+              _vehicleImages[i].path,
+              filename: 'vehicle_$i.jpg',
+              contentType: MediaType('image', 'jpeg'),
+            ),
+          );
+        }
+      }
+      var streamedResponse = await _httpClient.send(request).timeout(
+        const Duration(seconds: 25),
+      );
+      return await http.Response.fromStream(streamedResponse);
+    } on SocketException {
+      throw Exception('Network unreachable. Please check your internet connection.');
+    } on TimeoutException {
+      throw Exception('Server request timed out. Please check your internet connection.');
     }
-    var streamedResponse = await _httpClient.send(request);
-    return http.Response.fromStream(streamedResponse);
   }
 
   // Function to display error message
@@ -2004,6 +2092,9 @@ class _ChooseParkingPageState extends State<vendorChooseParkingPage> {
 
   // Function to book and print ticket
   Future<void> _bookAndPrint() async {
+    if (!await _checkOnlineAndNotify(actionName: 'book and print ticket')) {
+      return;
+    }
     // Determine vehicle type
     String vehicleType;
     switch (_selectedIndex) {
@@ -2167,7 +2258,11 @@ class _ChooseParkingPageState extends State<vendorChooseParkingPage> {
       'valetToken': _valetTokenController.text,
       'valetLocation': _valetLocationController.text,
       'valetDriverId': _selectedValetDriverId ?? '',
-      'isValet': _valetEnabled && _isValetSelected && _isValetUIApplicable(),
+      'isValet':
+          _valetEnabled &&
+          _isValetSelected &&
+          _isValetUIApplicable() &&
+          _isValetChargeApplicable(),
       'valetCharge':
           (_valetEnabled && _isValetSelected && _isValetChargeApplicable())
               ? _getValetChargeAmount().toString()
@@ -2187,8 +2282,6 @@ class _ChooseParkingPageState extends State<vendorChooseParkingPage> {
           decoded,
         );
         if (responseBody['message'] == 'Booking created successfully') {
-          // Auto-open barrier on entry check-in if enabled
-          UsbRelayService.autoOpenIfEnabled(event: 'entry');
           final String bookingId = responseBody['bookingId']?.toString() ?? '';
           final String invoiceId =
               UniversalPrintHelper.extractInvoiceIdFromJson(responseBody);
@@ -2227,26 +2320,35 @@ class _ChooseParkingPageState extends State<vendorChooseParkingPage> {
             ),
           );
 
+          // Trigger Matrix COSEC / Bluetooth relay barrier to open
+          BarrierService().openBarrier(context: context);
+          BluetoothRelayService().triggerOpenGate(
+            context: context,
+            showToast: true,
+          );
+
           _resetFields();
           _preWarmHttpConnection();
 
           // Non-blocking thermal print: hardware prints in background without stalling UI
-          unawaited(_printTicket(
-            vendorName: vendorName,
-            bookingId: bookingId,
-            invoiceId: invoiceId.isNotEmpty ? invoiceId : null,
-            vehicleType: vehicleType,
-            vehicleNumber: printVehicleNumber,
-            parkingDate: parkingDate,
-            parkingTime: parkingTime,
-            amount: receiptAmount,
-            personName: printPersonName,
-            mobileNumber: printMobileNumber,
-            includeDuration: false,
-            receiptSts: stsSnapshot,
-            instantParkingReceipt: instantReceipt,
-            valetChargeAmount: printValetAmount,
-          ));
+          unawaited(
+            _printTicket(
+              vendorName: vendorName,
+              bookingId: bookingId,
+              invoiceId: invoiceId.isNotEmpty ? invoiceId : null,
+              vehicleType: vehicleType,
+              vehicleNumber: printVehicleNumber,
+              parkingDate: parkingDate,
+              parkingTime: parkingTime,
+              amount: receiptAmount,
+              personName: printPersonName,
+              mobileNumber: printMobileNumber,
+              includeDuration: false,
+              receiptSts: stsSnapshot,
+              instantParkingReceipt: instantReceipt,
+              valetChargeAmount: printValetAmount,
+            ),
+          );
 
           final upiUri = responseBody['upi']?['uri'];
           final upiAmount = responseBody['upi']?['am']?.toString();
@@ -2297,6 +2399,9 @@ class _ChooseParkingPageState extends State<vendorChooseParkingPage> {
 
   // Function to book parking and show digital ticket & QR code on screen
   Future<void> _bookAndShow() async {
+    if (!await _checkOnlineAndNotify(actionName: 'create digital ticket')) {
+      return;
+    }
     // Determine vehicle type
     String vehicleType;
     switch (_selectedIndex) {
@@ -2462,7 +2567,11 @@ class _ChooseParkingPageState extends State<vendorChooseParkingPage> {
       'valetToken': _valetTokenController.text,
       'valetLocation': _valetLocationController.text,
       'valetDriverId': _selectedValetDriverId ?? '',
-      'isValet': _valetEnabled && _isValetSelected && _isValetUIApplicable(),
+      'isValet':
+          _valetEnabled &&
+          _isValetSelected &&
+          _isValetUIApplicable() &&
+          _isValetChargeApplicable(),
       'valetCharge':
           (_valetEnabled && _isValetSelected && _isValetChargeApplicable())
               ? _getValetChargeAmount().toString()
@@ -2482,8 +2591,6 @@ class _ChooseParkingPageState extends State<vendorChooseParkingPage> {
           decoded,
         );
         if (responseBody['message'] == 'Booking created successfully') {
-          // Auto-open barrier on entry check-in if enabled
-          UsbRelayService.autoOpenIfEnabled(event: 'entry');
           // Immediately dismiss button loading spinner so digital ticket opens instantly (~0.15s)
           setState(() {
             _isLoading = false;
@@ -2554,6 +2661,13 @@ class _ChooseParkingPageState extends State<vendorChooseParkingPage> {
             const SnackBar(content: Text('Parking successfully registered!')),
           );
 
+          // Trigger Matrix COSEC / Bluetooth relay barrier to open
+          BarrierService().openBarrier(context: context);
+          BluetoothRelayService().triggerOpenGate(
+            context: context,
+            showToast: true,
+          );
+
           _resetFields();
           _preWarmHttpConnection();
         } else {
@@ -2605,9 +2719,10 @@ class _ChooseParkingPageState extends State<vendorChooseParkingPage> {
             style: GoogleFonts.poppins(
               fontSize: labelFontSize,
               fontWeight: isBold ? FontWeight.w600 : FontWeight.normal,
-              color: (isBold && labelFontSize > 12)
-                  ? Colors.black87
-                  : Colors.grey.shade600,
+              color:
+                  (isBold && labelFontSize > 12)
+                      ? Colors.black87
+                      : Colors.grey.shade600,
             ),
           ),
           const SizedBox(width: 8),
@@ -2678,9 +2793,10 @@ class _ChooseParkingPageState extends State<vendorChooseParkingPage> {
 
     final double baseAmt =
         double.tryParse(amount.replaceAll(RegExp(r'[^0-9.]'), '')) ?? 0.0;
-    final double totalWithValet = isPrintAndExit
-        ? baseAmt
-        : (baseAmt + (appliedValetAmount > 0 ? appliedValetAmount : 0.0));
+    final double totalWithValet =
+        isPrintAndExit
+            ? baseAmt
+            : (baseAmt + (appliedValetAmount > 0 ? appliedValetAmount : 0.0));
     final String cleanedTotalAmt = _cleanAmountForReceipt(
       totalWithValet > 0 ? totalWithValet.toString() : amount,
     );
@@ -2743,396 +2859,417 @@ class _ChooseParkingPageState extends State<vendorChooseParkingPage> {
                 child: Padding(
                   padding: const EdgeInsets.all(20),
                   child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  // Header
-                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      Container(
-                        padding: const EdgeInsets.all(8),
-                        decoration: BoxDecoration(
-                          color: Colors.green.shade50,
-                          shape: BoxShape.circle,
-                        ),
-                        child: Icon(
-                          Icons.check_circle,
-                          color: Colors.green.shade600,
-                          size: 26,
-                        ),
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              isPrintAndExit
-                                  ? 'Exit Completed'
-                                  : 'Booking Confirmed',
-                              style: GoogleFonts.poppins(
-                                fontSize: 16,
-                                fontWeight: FontWeight.bold,
-                                color: Colors.black87,
-                              ),
-                            ),
-                            if (vendorName.trim().isNotEmpty)
-                              Text(
-                                vendorName.trim(),
-                                style: GoogleFonts.poppins(
-                                  fontSize: 12,
-                                  color: Colors.grey.shade600,
-                                ),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                          ],
-                        ),
-                      ),
-                      IconButton(
-                        icon: const Icon(Icons.close, size: 20),
-                        color: Colors.grey.shade500,
-                        onPressed: () => Navigator.pop(dialogContext),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 14),
-
-                  // Ticket Details Card
-                  Container(
-                    padding: const EdgeInsets.all(12),
-                    decoration: BoxDecoration(
-                      color: Colors.white,
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(color: Colors.grey.shade300),
-                      boxShadow: [
-                        BoxShadow(
-                          color: Colors.black.withOpacity(0.06),
-                          blurRadius: 8,
-                          spreadRadius: 1,
-                          offset: const Offset(0, 2),
-                        ),
-                      ],
-                    ),
-                    child: Column(
-                      children: [
-                        // Vehicle Number Banner
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            vertical: 8,
-                            horizontal: 12,
-                          ),
-                          decoration: BoxDecoration(
-                            color: ColorUtils.primarycolor().withOpacity(0.08),
-                            borderRadius: BorderRadius.circular(8),
-                            border: Border.all(
-                              color: ColorUtils.primarycolor().withOpacity(0.3),
-                            ),
-                          ),
-                          child: Row(
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            children: [
-                              Icon(
-                                vehicleIcon,
-                                color: ColorUtils.primarycolor(),
-                                size: 20,
-                              ),
-                              const SizedBox(width: 8),
-                              Flexible(
-                                child: Text(
-                                  vehicleNumber.toUpperCase(),
-                                  style: GoogleFonts.poppins(
-                                    fontSize: 18,
-                                    fontWeight: FontWeight.bold,
-                                    letterSpacing: 1.2,
-                                    color: ColorUtils.primarycolor(),
-                                  ),
-                                  overflow: TextOverflow.ellipsis,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                        if (vehicleImages.isNotEmpty) ...[
-                          const SizedBox(height: 10),
-                          ClipRRect(
-                            borderRadius: BorderRadius.circular(8),
-                            child: SizedBox(
-                              height: 120,
-                              width: double.infinity,
-                              child: Stack(
-                                fit: StackFit.expand,
-                                children: [
-                                  Image.file(
-                                    File(vehicleImages.first),
-                                    fit: BoxFit.cover,
-                                    errorBuilder:
-                                        (_, __, ___) => const SizedBox.shrink(),
-                                  ),
-                                  if (vehicleImages.length > 1)
-                                    Positioned(
-                                      top: 6,
-                                      right: 6,
-                                      child: Container(
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 6,
-                                          vertical: 2,
-                                        ),
-                                        decoration: BoxDecoration(
-                                          color: Colors.black.withOpacity(0.7),
-                                          borderRadius: BorderRadius.circular(
-                                            4,
-                                          ),
-                                        ),
-                                        child: Text(
-                                          '+${vehicleImages.length} photos',
-                                          style: const TextStyle(
-                                            color: Colors.white,
-                                            fontSize: 10,
-                                            fontWeight: FontWeight.bold,
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ],
-                        const SizedBox(height: 10),
-
-                        // Booking ID
-                        _buildTicketInfoRow('Token / ID', displayId),
-                        const Divider(height: 12),
-
-                        // Vehicle Type
-                        _buildTicketInfoRow('Vehicle Type', vehicleType),
-                        const Divider(height: 12),
-
-                        // Date & Time
-                        _buildTicketInfoRow(
-                          'Parked At',
-                          '$parkingDate, $parkingTime',
-                        ),
-                        const Divider(height: 12),
-
-                        if (isPrintAndExit &&
-                            exitDate != null &&
-                            exitDate.isNotEmpty) ...[
-                          _buildTicketInfoRow(
-                            'Exit At',
-                            '$exitDate${(exitTime != null && exitTime.isNotEmpty) ? ', $exitTime' : ''}',
-                          ),
-                          const Divider(height: 12),
-                        ],
-                        // Plan
-                        _buildTicketInfoRow('Plan', planLabel),
-
-                        const Divider(height: 12),
-
-                        // Total Amount (including valet if applicable)
-                        if (isPrintAndExit) ...[
+                      // Header
+                      Row(
+                        children: [
                           Container(
-                            margin: const EdgeInsets.symmetric(vertical: 6),
-                            padding: const EdgeInsets.symmetric(
-                              vertical: 12,
-                              horizontal: 14,
-                            ),
+                            padding: const EdgeInsets.all(8),
                             decoration: BoxDecoration(
                               color: Colors.green.shade50,
-                              borderRadius: BorderRadius.circular(10),
-                              border: Border.all(
-                                color: Colors.green.shade300,
-                                width: 1.5,
-                              ),
-                              boxShadow: [
-                                BoxShadow(
-                                  color: Colors.green.withOpacity(0.12),
-                                  blurRadius: 8,
-                                  spreadRadius: 1,
-                                  offset: const Offset(0, 2),
-                                ),
-                              ],
+                              shape: BoxShape.circle,
                             ),
-                            child: Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                              crossAxisAlignment: CrossAxisAlignment.center,
+                            child: Icon(
+                              Icons.check_circle,
+                              color: Colors.green.shade600,
+                              size: 26,
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
                                 Text(
-                                  'Total Amount',
+                                  isPrintAndExit
+                                      ? 'Exit Completed'
+                                      : 'Booking Confirmed',
                                   style: GoogleFonts.poppins(
                                     fontSize: 16,
-                                    fontWeight: FontWeight.w600,
-                                    color: Colors.grey.shade900,
+                                    fontWeight: FontWeight.bold,
+                                    color: Colors.black87,
                                   ),
                                 ),
-                                const SizedBox(width: 8),
-                                Flexible(
-                                  child: FittedBox(
-                                    fit: BoxFit.scaleDown,
-                                    alignment: Alignment.centerRight,
-                                    child: Text(
-                                      displayAmount,
-                                      style: GoogleFonts.poppins(
-                                        fontSize: 34,
-                                        fontWeight: FontWeight.w800,
-                                        color: Colors.green.shade700,
-                                        letterSpacing: 0.5,
-                                      ),
+                                if (vendorName.trim().isNotEmpty)
+                                  Text(
+                                    vendorName.trim(),
+                                    style: GoogleFonts.poppins(
+                                      fontSize: 12,
+                                      color: Colors.grey.shade600,
                                     ),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
                                   ),
-                                ),
                               ],
                             ),
                           ),
-                        ] else ...[
-                          _buildTicketInfoRow(
-                            'Total Amount',
-                            displayAmount,
-                            valueColor: Colors.green.shade700,
-                            isBold: true,
+                          IconButton(
+                            icon: const Icon(Icons.close, size: 20),
+                            color: Colors.grey.shade500,
+                            onPressed: () => Navigator.pop(dialogContext),
                           ),
                         ],
-                        if (personName.trim().isNotEmpty) ...[
-                          const Divider(height: 12),
-                          _buildTicketInfoRow('Customer', personName.trim()),
-                        ],
+                      ),
+                      const SizedBox(height: 14),
 
-                        if (mobileNumber.trim().isNotEmpty) ...[
-                          const Divider(height: 12),
-                          _buildTicketInfoRow('Mobile', mobileNumber.trim()),
-                        ],
-                      ],
-                    ),
-                  ),
-
-                  // QR Code (suppressed on Print and Exit as the vehicle is already exiting)
-                  if (!isPrintAndExit && bookingId.isNotEmpty) ...[
-                    const SizedBox(height: 14),
-                    Center(
-                      child: Container(
-                        padding: const EdgeInsets.all(10),
+                      // Ticket Details Card
+                      Container(
+                        padding: const EdgeInsets.all(12),
                         decoration: BoxDecoration(
                           color: Colors.white,
                           borderRadius: BorderRadius.circular(12),
-                          border: Border.all(
-                            color: Colors.grey.shade300,
-                            width: 1.2,
-                          ),
+                          border: Border.all(color: Colors.grey.shade300),
                           boxShadow: [
                             BoxShadow(
-                              color: Colors.black.withOpacity(0.04),
+                              color: Colors.black.withOpacity(0.06),
                               blurRadius: 8,
+                              spreadRadius: 1,
                               offset: const Offset(0, 2),
                             ),
                           ],
                         ),
-                        child: SizedBox(
-                          width: 160,
-                          height: 160,
-                          child: PrettyQrView.data(
-                            data: bookingId,
-                            errorCorrectLevel: QrErrorCorrectLevel.M,
-                            decoration: PrettyQrDecoration(
-                              shape: PrettyQrSmoothSymbol(
-                                color: ColorUtils.primarycolor(),
+                        child: Column(
+                          children: [
+                            // Vehicle Number Banner
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                vertical: 8,
+                                horizontal: 12,
                               ),
-                              background: Colors.white,
+                              decoration: BoxDecoration(
+                                color: ColorUtils.primarycolor().withOpacity(
+                                  0.08,
+                                ),
+                                borderRadius: BorderRadius.circular(8),
+                                border: Border.all(
+                                  color: ColorUtils.primarycolor().withOpacity(
+                                    0.3,
+                                  ),
+                                ),
+                              ),
+                              child: Row(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  Icon(
+                                    vehicleIcon,
+                                    color: ColorUtils.primarycolor(),
+                                    size: 20,
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Flexible(
+                                    child: Text(
+                                      vehicleNumber.toUpperCase(),
+                                      style: GoogleFonts.poppins(
+                                        fontSize: 18,
+                                        fontWeight: FontWeight.bold,
+                                        letterSpacing: 1.2,
+                                        color: ColorUtils.primarycolor(),
+                                      ),
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                  ),
+                                ],
+                              ),
                             ),
-                          ),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 16),
-                  ] else ...[
-                    const SizedBox(height: 16),
-                  ],
+                            if (vehicleImages.isNotEmpty) ...[
+                              const SizedBox(height: 10),
+                              ClipRRect(
+                                borderRadius: BorderRadius.circular(8),
+                                child: SizedBox(
+                                  height: 120,
+                                  width: double.infinity,
+                                  child: Stack(
+                                    fit: StackFit.expand,
+                                    children: [
+                                      Image.file(
+                                        File(vehicleImages.first),
+                                        fit: BoxFit.cover,
+                                        errorBuilder:
+                                            (_, __, ___) =>
+                                                const SizedBox.shrink(),
+                                      ),
+                                      if (vehicleImages.length > 1)
+                                        Positioned(
+                                          top: 6,
+                                          right: 6,
+                                          child: Container(
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 6,
+                                              vertical: 2,
+                                            ),
+                                            decoration: BoxDecoration(
+                                              color: Colors.black.withOpacity(
+                                                0.7,
+                                              ),
+                                              borderRadius:
+                                                  BorderRadius.circular(4),
+                                            ),
+                                            child: Text(
+                                              '+${vehicleImages.length} photos',
+                                              style: const TextStyle(
+                                                color: Colors.white,
+                                                fontSize: 10,
+                                                fontWeight: FontWeight.bold,
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ],
+                            const SizedBox(height: 10),
 
-                  // Action Buttons: Print Ticket & Done
-                  Row(
-                    children: [
-                      Expanded(
-                        child: OutlinedButton.icon(
-                          onPressed: () async {
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(
-                                content: Text('Printing ticket...'),
-                                duration: Duration(seconds: 1),
+                            // Booking ID
+                            _buildTicketInfoRow('Token / ID', displayId),
+                            const Divider(height: 12),
+
+                            // Vehicle Type
+                            _buildTicketInfoRow('Vehicle Type', vehicleType),
+                            const Divider(height: 12),
+
+                            // Date & Time
+                            _buildTicketInfoRow(
+                              'Parked At',
+                              '$parkingDate, $parkingTime',
+                            ),
+                            const Divider(height: 12),
+
+                            if (isPrintAndExit &&
+                                exitDate != null &&
+                                exitDate.isNotEmpty) ...[
+                              _buildTicketInfoRow(
+                                'Exit At',
+                                '$exitDate${(exitTime != null && exitTime.isNotEmpty) ? ', $exitTime' : ''}',
                               ),
-                            );
-                            await _printTicket(
-                              vendorName: vendorName,
-                              bookingId: bookingId,
-                              invoiceId: invoiceId,
-                              vehicleType: vehicleType,
-                              vehicleNumber: vehicleNumber,
-                              parkingDate: parkingDate,
-                              parkingTime: parkingTime,
-                              amount: amount,
-                              personName: personName,
-                              mobileNumber: mobileNumber,
-                              includeDuration: isPrintAndExit,
-                              receiptSts: receiptSts,
-                              instantParkingReceipt: instantParkingReceipt,
-                              isPrintAndExit: isPrintAndExit,
-                              valetChargeAmount: isPrintAndExit
-                                  ? null
-                                  : (appliedValetAmount > 0
-                                      ? appliedValetAmount
-                                      : null),
-                            );
-                          },
-                          icon: const Icon(Icons.print, size: 16),
-                          label: Text(
-                            'Print',
-                            style: GoogleFonts.poppins(
-                              fontSize: 13,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                          style: OutlinedButton.styleFrom(
-                            foregroundColor: ColorUtils.primarycolor(),
-                            side: BorderSide(color: ColorUtils.primarycolor()),
-                            padding: const EdgeInsets.symmetric(vertical: 12),
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(8),
-                            ),
-                          ),
+                              const Divider(height: 12),
+                            ],
+                            // Plan
+                            _buildTicketInfoRow('Plan', planLabel),
+
+                            const Divider(height: 12),
+
+                            // Total Amount (including valet if applicable)
+                            if (isPrintAndExit) ...[
+                              Container(
+                                margin: const EdgeInsets.symmetric(vertical: 6),
+                                padding: const EdgeInsets.symmetric(
+                                  vertical: 12,
+                                  horizontal: 14,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: Colors.green.shade50,
+                                  borderRadius: BorderRadius.circular(10),
+                                  border: Border.all(
+                                    color: Colors.green.shade300,
+                                    width: 1.5,
+                                  ),
+                                  boxShadow: [
+                                    BoxShadow(
+                                      color: Colors.green.withOpacity(0.12),
+                                      blurRadius: 8,
+                                      spreadRadius: 1,
+                                      offset: const Offset(0, 2),
+                                    ),
+                                  ],
+                                ),
+                                child: Row(
+                                  mainAxisAlignment:
+                                      MainAxisAlignment.spaceBetween,
+                                  crossAxisAlignment: CrossAxisAlignment.center,
+                                  children: [
+                                    Text(
+                                      'Total Amount',
+                                      style: GoogleFonts.poppins(
+                                        fontSize: 16,
+                                        fontWeight: FontWeight.w600,
+                                        color: Colors.grey.shade900,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Flexible(
+                                      child: FittedBox(
+                                        fit: BoxFit.scaleDown,
+                                        alignment: Alignment.centerRight,
+                                        child: Text(
+                                          displayAmount,
+                                          style: GoogleFonts.poppins(
+                                            fontSize: 34,
+                                            fontWeight: FontWeight.w800,
+                                            color: Colors.green.shade700,
+                                            letterSpacing: 0.5,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
+                            // ] else ...[
+                            //   _buildTicketInfoRow(
+                            //     'Total Amount',
+                            //     displayAmount,
+                            //     valueColor: Colors.green.shade700,
+                            //     isBold: true,
+                            //   ),
+                            // ],
+                            if (personName.trim().isNotEmpty) ...[
+                              const Divider(height: 12),
+                              _buildTicketInfoRow(
+                                'Customer',
+                                personName.trim(),
+                              ),
+                            ],
+
+                            if (mobileNumber.trim().isNotEmpty) ...[
+                              const Divider(height: 12),
+                              _buildTicketInfoRow(
+                                'Mobile',
+                                mobileNumber.trim(),
+                              ),
+                            ],
+                          ],
                         ),
                       ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: ElevatedButton.icon(
-                          onPressed: () => Navigator.pop(dialogContext),
-                          icon: const Icon(Icons.close, size: 16),
-                          label: Text(
-                            'Close',
-                            style: GoogleFonts.poppins(
-                              fontSize: 13,
-                              fontWeight: FontWeight.w600,
+
+                      // QR Code (suppressed on Print and Exit as the vehicle is already exiting)
+                      if (!isPrintAndExit && bookingId.isNotEmpty) ...[
+                        const SizedBox(height: 14),
+                        Center(
+                          child: Container(
+                            padding: const EdgeInsets.all(10),
+                            decoration: BoxDecoration(
+                              color: Colors.white,
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(
+                                color: Colors.grey.shade300,
+                                width: 1.2,
+                              ),
+                              boxShadow: [
+                                BoxShadow(
+                                  color: Colors.black.withOpacity(0.04),
+                                  blurRadius: 8,
+                                  offset: const Offset(0, 2),
+                                ),
+                              ],
                             ),
-                          ),
-                          style: ElevatedButton.styleFrom(
-                            backgroundColor: ColorUtils.primarycolor(),
-                            foregroundColor: Colors.white,
-                            padding: const EdgeInsets.symmetric(vertical: 12),
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(8),
+                            child: SizedBox(
+                              width: 160,
+                              height: 160,
+                              child: PrettyQrView.data(
+                                data: bookingId,
+                                errorCorrectLevel: QrErrorCorrectLevel.M,
+                                decoration: PrettyQrDecoration(
+                                  shape: PrettyQrSmoothSymbol(
+                                    color: ColorUtils.primarycolor(),
+                                  ),
+                                  background: Colors.white,
+                                ),
+                              ),
                             ),
-                            elevation: 2,
                           ),
                         ),
+                        const SizedBox(height: 16),
+                      ] else ...[
+                        const SizedBox(height: 16),
+                      ],
+
+                      // Action Buttons: Print Ticket & Done
+                      Row(
+                        children: [
+                          Expanded(
+                            child: OutlinedButton.icon(
+                              onPressed: () async {
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  const SnackBar(
+                                    content: Text('Printing ticket...'),
+                                    duration: Duration(seconds: 1),
+                                  ),
+                                );
+                                await _printTicket(
+                                  vendorName: vendorName,
+                                  bookingId: bookingId,
+                                  invoiceId: invoiceId,
+                                  vehicleType: vehicleType,
+                                  vehicleNumber: vehicleNumber,
+                                  parkingDate: parkingDate,
+                                  parkingTime: parkingTime,
+                                  amount: amount,
+                                  personName: personName,
+                                  mobileNumber: mobileNumber,
+                                  includeDuration: isPrintAndExit,
+                                  receiptSts: receiptSts,
+                                  instantParkingReceipt: instantParkingReceipt,
+                                  isPrintAndExit: isPrintAndExit,
+                                  valetChargeAmount:
+                                      isPrintAndExit
+                                          ? null
+                                          : (appliedValetAmount > 0
+                                              ? appliedValetAmount
+                                              : null),
+                                );
+                              },
+                              icon: const Icon(Icons.print, size: 16),
+                              label: Text(
+                                'Print',
+                                style: GoogleFonts.poppins(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              style: OutlinedButton.styleFrom(
+                                foregroundColor: ColorUtils.primarycolor(),
+                                side: BorderSide(
+                                  color: ColorUtils.primarycolor(),
+                                ),
+                                padding: const EdgeInsets.symmetric(
+                                  vertical: 12,
+                                ),
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(8),
+                                ),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: ElevatedButton.icon(
+                              onPressed: () => Navigator.pop(dialogContext),
+                              icon: const Icon(Icons.close, size: 16),
+                              label: Text(
+                                'Close',
+                                style: GoogleFonts.poppins(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              style: ElevatedButton.styleFrom(
+                                backgroundColor: ColorUtils.primarycolor(),
+                                foregroundColor: Colors.white,
+                                padding: const EdgeInsets.symmetric(
+                                  vertical: 12,
+                                ),
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(8),
+                                ),
+                                elevation: 2,
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
                     ],
                   ),
-                ],
+                ),
               ),
             ),
           ),
-        ),
-      ),
-    );
-  },
+        );
+      },
     );
   }
 
@@ -3903,8 +4040,10 @@ class _ChooseParkingPageState extends State<vendorChooseParkingPage> {
     }
     final cleanedAmt = _cleanAmountForReceipt(finalAmt.toString());
 
-    // Parking Amount is shown ONLY on exit receipts
-    if (isPrintAndExit) {
+    // Parking Amount is shown on exit receipts OR for fixed passes and subscriptions (Weekly, 15 Days, Monthly, 12hr, 24hr/Full Day, 48hr, 72hr)
+    final bool isFixedPassOrSubscription =
+        isPass || isSubscription || !isHourly || isPassOrSubscriptionSts(receiptSts);
+    if (isPrintAndExit || isFixedPassOrSubscription) {
       if (isPass && passHoursForReceipt != null) {
         // Pass booking (12hr / 24hr / 48hr / 72hr)
         if (cleanedAmt.isNotEmpty && cleanedAmt != '0') {
@@ -3914,10 +4053,16 @@ class _ChooseParkingPageState extends State<vendorChooseParkingPage> {
                   : '$passHoursForReceipt Hour';
           await SunmiPrinter.printText('$label Pass');
           await SunmiPrinter.lineWrap(1);
-          for (final line in UniversalPrintHelper.formatBoxedLines('Parking Amount : Rs. $cleanedAmt')) {
+          for (final line in UniversalPrintHelper.formatBoxedLines(
+            'Parking Amount : Rs. $cleanedAmt',
+          )) {
             await SunmiPrinter.printText(
               line,
-              style: SunmiTextStyle(fontSize: 26, align: SunmiPrintAlign.CENTER, bold: true),
+              style: SunmiTextStyle(
+                fontSize: 26,
+                align: SunmiPrintAlign.CENTER,
+                bold: true,
+              ),
             );
             await SunmiPrinter.lineWrap(1);
           }
@@ -3927,18 +4072,26 @@ class _ChooseParkingPageState extends State<vendorChooseParkingPage> {
         String label;
         if (snap == 'weekly' ||
             (receiptSts == null && _isWeeklySubscriptionSelected())) {
-          label = 'Weekly';
+          label = 'Weekly Pass';
         } else if (snap == '15day' ||
             (receiptSts == null && _is15DaySubscriptionSelected())) {
-          label = '15 Days';
+          label = '15 Days Pass';
         } else {
-          label = 'Monthly';
+          label = 'Monthly Pass';
         }
         if (cleanedAmt.isNotEmpty && cleanedAmt != '0') {
-          for (final line in UniversalPrintHelper.formatBoxedLines('$label : Rs. $cleanedAmt')) {
+          await SunmiPrinter.printText(label);
+          await SunmiPrinter.lineWrap(1);
+          for (final line in UniversalPrintHelper.formatBoxedLines(
+            'Parking Amount : Rs. $cleanedAmt',
+          )) {
             await SunmiPrinter.printText(
               line,
-              style: SunmiTextStyle(fontSize: 26, align: SunmiPrintAlign.CENTER, bold: true),
+              style: SunmiTextStyle(
+                fontSize: 26,
+                align: SunmiPrintAlign.CENTER,
+                bold: true,
+              ),
             );
             await SunmiPrinter.lineWrap(1);
           }
@@ -3946,21 +4099,35 @@ class _ChooseParkingPageState extends State<vendorChooseParkingPage> {
       } else if (!isHourly) {
         // 24-hour (full day) mode
         if (cleanedAmt.isNotEmpty && cleanedAmt != '0') {
-          for (final line in UniversalPrintHelper.formatBoxedLines('Full Day : Rs. $cleanedAmt')) {
+          await SunmiPrinter.printText('Full Day Pass');
+          await SunmiPrinter.lineWrap(1);
+          for (final line in UniversalPrintHelper.formatBoxedLines(
+            'Parking Amount : Rs. $cleanedAmt',
+          )) {
             await SunmiPrinter.printText(
               line,
-              style: SunmiTextStyle(fontSize: 26, align: SunmiPrintAlign.CENTER, bold: true),
+              style: SunmiTextStyle(
+                fontSize: 26,
+                align: SunmiPrintAlign.CENTER,
+                bold: true,
+              ),
             );
             await SunmiPrinter.lineWrap(1);
           }
         }
       } else {
-        // Hourly, no pass
+        // Hourly, no pass (exit receipt only)
         if (cleanedAmt.isNotEmpty && cleanedAmt != '0') {
-          for (final line in UniversalPrintHelper.formatBoxedLines('Parking Amount : Rs. $cleanedAmt')) {
+          for (final line in UniversalPrintHelper.formatBoxedLines(
+            'Parking Amount : Rs. $cleanedAmt',
+          )) {
             await SunmiPrinter.printText(
               line,
-              style: SunmiTextStyle(fontSize: 26, align: SunmiPrintAlign.CENTER, bold: true),
+              style: SunmiTextStyle(
+                fontSize: 26,
+                align: SunmiPrintAlign.CENTER,
+                bold: true,
+              ),
             );
             await SunmiPrinter.lineWrap(1);
           }
@@ -4129,6 +4296,7 @@ class _ChooseParkingPageState extends State<vendorChooseParkingPage> {
           mobileNumber: mobileNumber,
           duration: '',
           bookType: isHourly ? 'Hourly' : '24 Hours',
+          sts: receiptSts ?? _stsForBookingRequest(),
           isEntryReceipt: !isPrintAndExit,
         );
         return;
@@ -4312,6 +4480,9 @@ class _ChooseParkingPageState extends State<vendorChooseParkingPage> {
 
   // Function to print ticket and exit
   Future<void> _printAndExit() async {
+    if (!await _checkOnlineAndNotify(actionName: 'process print & exit')) {
+      return;
+    }
     // Determine vehicle type
     String vehicleType;
     switch (_selectedIndex) {
@@ -4450,11 +4621,12 @@ class _ChooseParkingPageState extends State<vendorChooseParkingPage> {
     final double baseAmt =
         double.tryParse(amount.replaceAll(RegExp(r'[^0-9.]'), '')) ?? 0.0;
     final double finalExitTotal = baseAmt + appliedValetAmount;
-    final String finalExitTotalStr = finalExitTotal > 0
-        ? (finalExitTotal == finalExitTotal.roundToDouble()
-            ? finalExitTotal.round().toString()
-            : finalExitTotal.toStringAsFixed(2))
-        : amount;
+    final String finalExitTotalStr =
+        finalExitTotal > 0
+            ? (finalExitTotal == finalExitTotal.roundToDouble()
+                ? finalExitTotal.round().toString()
+                : finalExitTotal.toStringAsFixed(2))
+            : amount;
 
     final String stsSnapshot = _stsForBookingRequest();
     final data = {
@@ -4489,7 +4661,11 @@ class _ChooseParkingPageState extends State<vendorChooseParkingPage> {
       'valetToken': _valetTokenController.text,
       'valetLocation': _valetLocationController.text,
       'valetDriverId': _selectedValetDriverId ?? '',
-      'isValet': _valetEnabled && _isValetSelected && _isValetUIApplicable(),
+      'isValet':
+          _valetEnabled &&
+          _isValetSelected &&
+          _isValetUIApplicable() &&
+          _isValetChargeApplicable(),
       'valetCharge':
           (_valetEnabled && _isValetSelected && _isValetChargeApplicable())
               ? _getValetChargeAmount().toString()
@@ -4509,8 +4685,6 @@ class _ChooseParkingPageState extends State<vendorChooseParkingPage> {
           decoded,
         );
         if (responseBody['message'] == 'Booking created successfully') {
-          // Auto-open barrier on exit if enabled
-          UsbRelayService.autoOpenIfEnabled(event: 'exit');
           final String bookingId = responseBody['bookingId']?.toString() ?? '';
           final String invoiceId =
               UniversalPrintHelper.extractInvoiceIdFromJson(responseBody);
@@ -4544,23 +4718,25 @@ class _ChooseParkingPageState extends State<vendorChooseParkingPage> {
           });
 
           // Non-blocking thermal print: hardware prints in background without stalling UI
-          unawaited(_printTicket(
-            vendorName: vendorName,
-            bookingId: bookingId,
-            invoiceId: invoiceId.isNotEmpty ? invoiceId : null,
-            vehicleType: vehicleType,
-            vehicleNumber: printVehicleNumber,
-            parkingDate: parkingDate,
-            parkingTime: parkingTime,
-            amount: printTotalAmt,
-            personName: printPersonName,
-            mobileNumber: printMobileNumber,
-            includeDuration: false,
-            receiptSts: stsSnapshot,
-            instantParkingReceipt: instantReceipt,
-            isPrintAndExit: true,
-            valetChargeAmount: null,
-          ));
+          unawaited(
+            _printTicket(
+              vendorName: vendorName,
+              bookingId: bookingId,
+              invoiceId: invoiceId.isNotEmpty ? invoiceId : null,
+              vehicleType: vehicleType,
+              vehicleNumber: printVehicleNumber,
+              parkingDate: parkingDate,
+              parkingTime: parkingTime,
+              amount: printTotalAmt,
+              personName: printPersonName,
+              mobileNumber: printMobileNumber,
+              includeDuration: false,
+              receiptSts: stsSnapshot,
+              instantParkingReceipt: instantReceipt,
+              isPrintAndExit: true,
+              valetChargeAmount: null,
+            ),
+          );
 
           final upiUri = responseBody['upi']?['uri'];
           final upiAmount = responseBody['upi']?['am']?.toString();
@@ -4621,6 +4797,13 @@ class _ChooseParkingPageState extends State<vendorChooseParkingPage> {
               ),
               duration: Duration(seconds: 2),
             ),
+          );
+
+          // Trigger Matrix COSEC / Bluetooth relay barrier to open
+          BarrierService().openBarrier(context: context);
+          BluetoothRelayService().triggerOpenGate(
+            context: context,
+            showToast: true,
           );
 
           _resetFields();
@@ -4731,6 +4914,52 @@ class _ChooseParkingPageState extends State<vendorChooseParkingPage> {
                       icon: Icon(Icons.qr_code_scanner, color: Colors.green),
                     ),
                     IconButton(
+                      tooltip: 'Open Barrier (Long press for settings)',
+                      onPressed:
+                          _isBarrierOpening
+                              ? null
+                              : () async {
+                                final matrixConfig =
+                                    await BarrierService().getConfig();
+                                if (!matrixConfig.isConfigured) {
+                                  if (context.mounted) {
+                                    MatrixBarrierSettingsDialog.show(context);
+                                  }
+                                  return;
+                                }
+
+                                setState(() => _isBarrierOpening = true);
+                                try {
+                                  await BarrierService().openBarrier(
+                                    context: context,
+                                    showFeedback: true,
+                                  );
+                                  // Also trigger Bluetooth relay if configured
+                                  await BluetoothRelayService().triggerOpenGate(
+                                    context: context,
+                                  );
+                                } finally {
+                                  if (mounted) {
+                                    setState(() => _isBarrierOpening = false);
+                                  }
+                                }
+                              },
+                      icon:
+                          _isBarrierOpening
+                              ? SizedBox(
+                                width: 20,
+                                height: 20,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: ColorUtils.primarycolor(),
+                                ),
+                              )
+                              : Icon(
+                                Icons.sensor_door,
+                                color: ColorUtils.primarycolor(),
+                              ),
+                    ),
+                    IconButton(
                       onPressed: () {
                         Navigator.push(
                           context,
@@ -4795,78 +5024,1055 @@ class _ChooseParkingPageState extends State<vendorChooseParkingPage> {
                 },
                 child: SingleChildScrollView(
                   child: Padding(
-                  padding: const EdgeInsets.all(15.0),
-                  child: Column(
-                    children: [
-                      Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          // Top Row: Vehicle Toggles and Valet Checkbox
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                            children: [
-                              Row(
-                                children: [
-                                  _buildVehicleToggleItem(
-                                    0,
-                                    Icons.directions_car,
-                                    "Car",
-                                    isDisabled:
-                                        !(_enabledSettings['carEnabled'] ??
-                                            true),
+                    padding: const EdgeInsets.all(15.0),
+                    child: Column(
+                      children: [
+                        Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            if (!_isDeviceOnline)
+                              Container(
+                                width: double.infinity,
+                                margin: const EdgeInsets.only(bottom: 12),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 14,
+                                  vertical: 10,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: Colors.red.shade50,
+                                  borderRadius: BorderRadius.circular(10),
+                                  border: Border.all(
+                                    color: Colors.red.shade300,
                                   ),
-                                  _buildVehicleToggleItem(
-                                    1,
-                                    Icons.two_wheeler,
-                                    "Bike",
-                                    isDisabled:
-                                        !(_enabledSettings['bikeEnabled'] ??
-                                            true),
-                                  ),
-                                  _buildVehicleToggleItem(
-                                    2,
-                                    Icons.settings,
-                                    "Others",
-                                    isDisabled:
-                                        !(_enabledSettings['othersEnabled'] ??
-                                            true),
-                                  ),
-                                ],
-                              ),
-                              if (_isValetUIApplicable())
-                                Row(
+                                ),
+                                child: Row(
                                   children: [
-                                    Checkbox(
-                                      value: _isValetSelected,
-                                      onChanged: (val) {
-                                        setState(() {
-                                          _isValetSelected = val ?? false;
-                                          _valetEnabled = _isValetSelected;
-                                        });
-                                        _updateValetGlobalState(
-                                          _isValetSelected,
-                                        );
-                                      },
-                                      activeColor: ColorUtils.primarycolor(),
-                                      visualDensity: VisualDensity.compact,
+                                    Icon(
+                                      Icons.wifi_off_rounded,
+                                      color: Colors.red.shade700,
+                                      size: 22,
                                     ),
-                                    Text(
-                                      "Valet",
-                                      style: GoogleFonts.poppins(
-                                        fontSize: 14,
-                                        fontWeight: FontWeight.w600,
-                                        color: Colors.black87,
+                                    const SizedBox(width: 10),
+                                    Expanded(
+                                      child: Text(
+                                        'Offline Mode: Booking creation is disabled until internet is restored.',
+                                        style: GoogleFonts.poppins(
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w600,
+                                          color: Colors.red.shade800,
+                                        ),
                                       ),
                                     ),
                                   ],
                                 ),
+                              ),
+                            // Top Row: Vehicle Toggles and Valet Checkbox
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                Row(
+                                  children: [
+                                    _buildVehicleToggleItem(
+                                      0,
+                                      Icons.directions_car,
+                                      "Car",
+                                      isDisabled:
+                                          !(_enabledSettings['carEnabled'] ??
+                                              true),
+                                    ),
+                                    _buildVehicleToggleItem(
+                                      1,
+                                      Icons.two_wheeler,
+                                      "Bike",
+                                      isDisabled:
+                                          !(_enabledSettings['bikeEnabled'] ??
+                                              true),
+                                    ),
+                                    _buildVehicleToggleItem(
+                                      2,
+                                      Icons.settings,
+                                      "Others",
+                                      isDisabled:
+                                          !(_enabledSettings['othersEnabled'] ??
+                                              true),
+                                    ),
+                                  ],
+                                ),
+                                if (_isValetUIApplicable())
+                                  Row(
+                                    children: [
+                                      Checkbox(
+                                        value: _isValetSelected,
+                                        onChanged: (val) {
+                                          setState(() {
+                                            _isValetSelected = val ?? false;
+                                            _valetEnabled = _isValetSelected;
+                                          });
+                                          _updateValetGlobalState(
+                                            _isValetSelected,
+                                          );
+                                        },
+                                        activeColor: ColorUtils.primarycolor(),
+                                        visualDensity: VisualDensity.compact,
+                                      ),
+                                      Text(
+                                        "Valet",
+                                        style: GoogleFonts.poppins(
+                                          fontSize: 14,
+                                          fontWeight: FontWeight.w600,
+                                          color: Colors.black87,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                              ],
+                            ),
+                            // Captured vehicle picture preview between Top Row and Input Row
+                            if (_vehicleImages.isNotEmpty) ...[
+                              const SizedBox(height: 8),
+                              SizedBox(
+                                height: 130,
+                                child: ListView.builder(
+                                  scrollDirection: Axis.horizontal,
+                                  itemCount: _vehicleImages.length,
+                                  itemBuilder: (context, index) {
+                                    return Padding(
+                                      padding: const EdgeInsets.only(right: 10),
+                                      child: Stack(
+                                        children: [
+                                          GestureDetector(
+                                            onTap: () {
+                                              showDialog(
+                                                context: context,
+                                                builder:
+                                                    (_) => Dialog(
+                                                      backgroundColor:
+                                                          Colors.transparent,
+                                                      insetPadding:
+                                                          const EdgeInsets.all(
+                                                            16,
+                                                          ),
+                                                      child: Stack(
+                                                        alignment:
+                                                            Alignment.topRight,
+                                                        children: [
+                                                          ClipRRect(
+                                                            borderRadius:
+                                                                BorderRadius.circular(
+                                                                  12,
+                                                                ),
+                                                            child: Image.file(
+                                                              _vehicleImages[index],
+                                                            ),
+                                                          ),
+                                                          Positioned(
+                                                            top: 8,
+                                                            right: 8,
+                                                            child: GestureDetector(
+                                                              onTap:
+                                                                  () =>
+                                                                      Navigator.pop(
+                                                                        context,
+                                                                      ),
+                                                              child: Container(
+                                                                padding:
+                                                                    const EdgeInsets.all(
+                                                                      6,
+                                                                    ),
+                                                                decoration: const BoxDecoration(
+                                                                  color:
+                                                                      Colors
+                                                                          .black54,
+                                                                  shape:
+                                                                      BoxShape
+                                                                          .circle,
+                                                                ),
+                                                                child: const Icon(
+                                                                  Icons.close,
+                                                                  color:
+                                                                      Colors
+                                                                          .white,
+                                                                  size: 20,
+                                                                ),
+                                                              ),
+                                                            ),
+                                                          ),
+                                                        ],
+                                                      ),
+                                                    ),
+                                              );
+                                            },
+                                            child: Container(
+                                              decoration: BoxDecoration(
+                                                borderRadius:
+                                                    BorderRadius.circular(8),
+                                                border: Border.all(
+                                                  color:
+                                                      ColorUtils.primarycolor(),
+                                                  width: 1.5,
+                                                ),
+                                              ),
+                                              child: ClipRRect(
+                                                borderRadius:
+                                                    BorderRadius.circular(7),
+                                                child: Image.file(
+                                                  _vehicleImages[index],
+                                                  width:
+                                                      MediaQuery.of(
+                                                        context,
+                                                      ).size.width -
+                                                      30,
+                                                  height: 130,
+                                                  fit: BoxFit.cover,
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                          Positioned(
+                                            top: 6,
+                                            right: 6,
+                                            child: GestureDetector(
+                                              behavior: HitTestBehavior.opaque,
+                                              onTap:
+                                                  () => _removeVehicleImage(
+                                                    index,
+                                                  ),
+                                              child: Container(
+                                                width: 30,
+                                                height: 30,
+                                                decoration: BoxDecoration(
+                                                  color: Colors.red.shade600,
+                                                  shape: BoxShape.circle,
+                                                  border: Border.all(
+                                                    color: Colors.white,
+                                                    width: 1.5,
+                                                  ),
+                                                  boxShadow: [
+                                                    BoxShadow(
+                                                      color: Colors.black
+                                                          .withOpacity(0.35),
+                                                      blurRadius: 4,
+                                                      offset: const Offset(
+                                                        0,
+                                                        2,
+                                                      ),
+                                                    ),
+                                                  ],
+                                                ),
+                                                child: const Center(
+                                                  child: Icon(
+                                                    Icons.close_rounded,
+                                                    size: 18,
+                                                    color: Colors.white,
+                                                  ),
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    );
+                                  },
+                                ),
+                              ),
+                              const SizedBox(height: 8),
+                            ] else
+                              const SizedBox(height: 10),
+                            // Input Fields Row
+                            Row(
+                              children: [
+                                if (_isValetSelected && _isValetUIApplicable())
+                                  Expanded(
+                                    flex: 2,
+                                    child: _buildLabelAboveField(
+                                      label: 'Valet Token',
+                                      child: _buildSmallField(
+                                        _valetTokenController,
+                                        _valetTokenFocusNode,
+                                        'Token',
+                                        borderRadius: BorderRadius.circular(8),
+                                        keyboardType: TextInputType.number,
+                                        enabled: _isValetSelected,
+                                      ),
+                                    ),
+                                  ),
+                                if (_isValetSelected && _isValetUIApplicable())
+                                  const SizedBox(width: 5),
+                                Expanded(
+                                  flex: 3,
+                                  child: _buildLabelAboveField(
+                                    label: 'Enter Vehicle No *',
+                                    labelColor: Colors.grey,
+                                    child: _buildSmallField(
+                                      carController,
+                                      _carFocusNode,
+                                      'Vehicle No',
+                                      isRequired: true,
+                                      autofocus: false,
+                                      borderRadius: BorderRadius.circular(8),
+                                      keyboardType: TextInputType.number,
+                                      inputFormatters: [
+                                        UpperCaseTextFormatter(),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 5),
+                                _buildCameraIconButton(),
+                                if (_isValetSelected && _isValetUIApplicable())
+                                  const SizedBox(width: 5),
+                                if (_isValetSelected && _isValetUIApplicable())
+                                  Expanded(
+                                    flex: 3,
+                                    child: _buildLabelAboveField(
+                                      label: 'Parking Location',
+                                      child: _buildSmallField(
+                                        _valetLocationController,
+                                        _valetLocationFocusNode,
+                                        'Location',
+                                        borderRadius: BorderRadius.circular(8),
+                                        enabled: _isValetSelected,
+                                      ),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ],
+                        ),
+
+                        const SizedBox(height: 20),
+                        Builder(
+                          builder: (context) {
+                            final vehicleTypeForPricing =
+                                _currentVehicleTypeForPricing();
+                            final weeklyAmtStr = _cleanAmountForReceipt(
+                              _getChargeAmountByTypePattern(
+                                    vehicleTypeForPricing,
+                                    RegExp(r"weekly", caseSensitive: false),
+                                  ) ??
+                                  "0",
+                            );
+                            final day15AmtStr = _cleanAmountForReceipt(
+                              _getChargeAmountByTypePattern(
+                                    vehicleTypeForPricing,
+                                    RegExp(r"15.?days?", caseSensitive: false),
+                                  ) ??
+                                  "0",
+                            );
+                            final monthlyAmtStr = _cleanAmountForReceipt(
+                              _getChargeAmountByTypePattern(
+                                    vehicleTypeForPricing,
+                                    RegExp(
+                                      r"^monthly$|monthly",
+                                      caseSensitive: false,
+                                    ),
+                                  ) ??
+                                  "0",
+                            );
+
+                            final isInstantDisabled =
+                                !(_enabledSettings['${vehicleTypeForPricing.toLowerCase()}Temporary'] ??
+                                    true);
+                            final isWeeklyDisabled =
+                                !(_enabledSettings['${vehicleTypeForPricing.toLowerCase()}Weekly'] ??
+                                    false);
+                            final is15DayDisabled =
+                                !(_enabledSettings['${vehicleTypeForPricing.toLowerCase()}15Day'] ??
+                                    false);
+                            final isMonthlyDisabled =
+                                !(_enabledSettings['${vehicleTypeForPricing.toLowerCase()}Monthly'] ??
+                                    false);
+
+                            return Row(
+                              children: [
+                                _buildModeButton(
+                                  "Instant\nParking",
+                                  _selectedOption == 'Instant' &&
+                                      _selectedPass == null,
+                                  () {
+                                    setState(() {
+                                      _selectedOption = 'Instant';
+                                      isHourly = true;
+                                      _selectedPass =
+                                          null; // Always clear pass when standard Instant is chosen
+                                      dateTimeController.text =
+                                          _getFormattedCurrentDateTime();
+                                    });
+                                  },
+                                  bottomText:
+                                      _instantCompactPricingText(
+                                        _currentVehicleTypeForPricing(),
+                                      ) ??
+                                      '',
+                                  isDisabled: isInstantDisabled,
+                                ),
+                                const SizedBox(width: 8),
+                                _buildModeButton(
+                                  "Weekly\nPass",
+                                  _selectedOption == 'Subscription' &&
+                                      dropdownValue == "Weekly Subscription",
+                                  () {
+                                    setState(() {
+                                      _selectedOption = 'Subscription';
+                                      dropdownValue = "Weekly Subscription";
+                                      _selectedPass = null;
+                                      dateTimeController.clear();
+                                      subscriptionDateTimeController.clear();
+                                    });
+                                  },
+                                  bottomText: '₹$weeklyAmtStr',
+                                  isDisabled: isWeeklyDisabled,
+                                ),
+                                const SizedBox(width: 8),
+                                _buildModeButton(
+                                  "15 Days\nPass",
+                                  _selectedOption == 'Subscription' &&
+                                      dropdownValue == "15 Days Subscription",
+                                  () {
+                                    setState(() {
+                                      _selectedOption = 'Subscription';
+                                      dropdownValue = "15 Days Subscription";
+                                      _selectedPass = null;
+                                      dateTimeController.clear();
+                                      subscriptionDateTimeController.clear();
+                                    });
+                                  },
+                                  bottomText: '₹$day15AmtStr',
+                                  isDisabled: is15DayDisabled,
+                                ),
+                                const SizedBox(width: 8),
+                                _buildModeButton(
+                                  "Monthly\nSubscription",
+                                  _selectedOption == 'Subscription' &&
+                                      dropdownValue == "Monthly Subscription",
+                                  () {
+                                    setState(() {
+                                      _selectedOption = 'Subscription';
+                                      dropdownValue = "Monthly Subscription";
+                                      _selectedPass = null;
+                                      dateTimeController.clear();
+                                      subscriptionDateTimeController.clear();
+                                    });
+                                  },
+                                  bottomText: '₹$monthlyAmtStr',
+                                  isDisabled: isMonthlyDisabled,
+                                ),
+                              ],
+                            );
+                          },
+                        ),
+                        // Keep legacy panel available but hidden (amounts now live under each button).
+                        Offstage(
+                          offstage: true,
+                          child: _buildPricingSummaryPanel(),
+                        ),
+                        const SizedBox(height: 15),
+                        // Show amount on each pass button (12/24/48/72).
+                        Builder(
+                          builder: (context) {
+                            final vehicleTypeForPricing =
+                                _currentVehicleTypeForPricing();
+                            final hr12AmtStr = _cleanAmountForReceipt(
+                              _getPassAmountForVehicle(
+                                    vehicleTypeForPricing,
+                                    12,
+                                  ) ??
+                                  '0',
+                            );
+                            final hr24AmtStr = _cleanAmountForReceipt(
+                              _getFullDayAmountForVehicle(
+                                    vehicleTypeForPricing,
+                                  ) ??
+                                  '0',
+                            );
+                            final hr48AmtStr = _cleanAmountForReceipt(
+                              _getPassAmountForVehicle(
+                                    vehicleTypeForPricing,
+                                    48,
+                                  ) ??
+                                  '0',
+                            );
+                            final hr72AmtStr = _cleanAmountForReceipt(
+                              _getPassAmountForVehicle(
+                                    vehicleTypeForPricing,
+                                    72,
+                                  ) ??
+                                  '0',
+                            );
+
+                            final is12hDisabled =
+                                !(_enabledSettings['${vehicleTypeForPricing.toLowerCase()}12h'] ??
+                                    false);
+                            final is24hDisabled =
+                                !(_enabledSettings['${vehicleTypeForPricing.toLowerCase()}FullDay'] ??
+                                    false);
+                            final is48hDisabled =
+                                !(_enabledSettings['${vehicleTypeForPricing.toLowerCase()}48h'] ??
+                                    false);
+                            final is72hDisabled =
+                                !(_enabledSettings['${vehicleTypeForPricing.toLowerCase()}72h'] ??
+                                    false);
+
+                            return Row(
+                              children: [
+                                _buildPassButton(
+                                  12,
+                                  _selectedPass == 12,
+                                  () => _handlePassSelection(12),
+                                  bottomText: '₹$hr12AmtStr',
+                                  isDisabled: is12hDisabled,
+                                ),
+                                const SizedBox(width: 5),
+                                _buildPassButton(
+                                  24,
+                                  _selectedPass == 24,
+                                  () => _handlePassSelection(24),
+                                  topText: "Full Day",
+                                  bottomText: '₹$hr24AmtStr',
+                                  isDisabled: is24hDisabled,
+                                ),
+                                const SizedBox(width: 5),
+                                _buildPassButton(
+                                  48,
+                                  _selectedPass == 48,
+                                  () => _handlePassSelection(48),
+                                  bottomText: '₹$hr48AmtStr',
+                                  isDisabled: is48hDisabled,
+                                ),
+                                const SizedBox(width: 5),
+                                _buildPassButton(
+                                  72,
+                                  _selectedPass == 72,
+                                  () => _handlePassSelection(72),
+                                  bottomText: '₹$hr72AmtStr',
+                                  isDisabled: is72hDisabled,
+                                ),
+                              ],
+                            );
+                          },
+                        ),
+                        const SizedBox(height: 15),
+                        Row(
+                          children: [
+                            _buildActionButton(
+                              "Book Now",
+                              Icons.check_circle,
+                              ColorUtils.primarycolor(),
+                              _registerParking,
+                              isDisabled: !_bookEnabled,
+                              isLoading:
+                                  _isLoading &&
+                                  _activeLoadingButton == 'bookNow',
+                            ),
+                            if (_printEnabled) ...[
+                              const SizedBox(width: 8),
+                              _buildActionButton(
+                                "Book and Print",
+                                Icons.print,
+                                ColorUtils.primarycolor(),
+                                _bookAndPrint,
+                                isDisabled: !_bookEnabled,
+                                isLoading:
+                                    _isLoading &&
+                                    _activeLoadingButton == 'bookAndPrint',
+                              ),
+                            ],
+                          ],
+                        ),
+                        if (_exitEnabled || _bookAndShowEnabled) ...[
+                          const SizedBox(height: 8),
+                          Row(
+                            children: [
+                              if (_exitEnabled)
+                                _buildActionButton(
+                                  (_isPineLabsEnabled &&
+                                          _paymentMode == 'Online')
+                                      ? "Pay Now"
+                                      : "Print and Exit",
+                                  (_isPineLabsEnabled &&
+                                          _paymentMode == 'Online')
+                                      ? Icons.payment
+                                      : Icons.exit_to_app,
+                                  ColorUtils.primarycolor(),
+                                  (_isPineLabsEnabled &&
+                                          _paymentMode == 'Online')
+                                      ? _payNowAndPrint
+                                      : _printAndExit,
+                                  isDisabled: !_bookEnabled,
+                                  isLoading:
+                                      _isLoading &&
+                                      (_activeLoadingButton == 'printAndExit' ||
+                                          _activeLoadingButton == 'payNow'),
+                                ),
+                              if (_exitEnabled && _bookAndShowEnabled)
+                                const SizedBox(width: 8),
+                              if (_bookAndShowEnabled)
+                                _buildActionButton(
+                                  "Book and Show",
+                                  Icons.qr_code_2,
+                                  ColorUtils.primarycolor(),
+                                  _bookAndShow,
+                                  isDisabled: !_bookEnabled,
+                                  isLoading:
+                                      _isLoading &&
+                                      _activeLoadingButton == 'bookAndShow',
+                                ),
                             ],
                           ),
-                          // Captured vehicle picture preview between Top Row and Input Row
-                          if (_vehicleImages.isNotEmpty) ...[
-                            const SizedBox(height: 8),
+                        ],
+                        const SizedBox(height: 15),
+                        // Compact Date/Time Picker with grey background for Instant, white for others
+                        _selectedOption == 'Instant'
+                            ? greyfield(
+                              labelColor: customTeal,
+                              selectedColor: customTeal,
+                              controller: dateTimeController,
+                              focusNode: _dateTimeFocusNode,
+                              keyboard: TextInputType.text,
+                              obscure: false,
+                              textInputAction: TextInputAction.done,
+                              inputFormatter: const [],
+                              label: 'Select Parking Date & Time',
+                              hint: 'Select Parking Date & Time',
+                              prefixIcon: Icon(
+                                Icons.calendar_today,
+                                color: customTeal,
+                                size: 14,
+                              ),
+                              suffixIcon: Padding(
+                                padding: const EdgeInsets.only(right: 8.0),
+                                child: Icon(
+                                  Icons.keyboard_arrow_down,
+                                  color: customTeal,
+                                  size: 20,
+                                ),
+                              ),
+                              readOnly: true,
+                              onTap: null, // Not editable for Instant
+                            )
+                            : CusTextField(
+                              labelColor: customTeal,
+                              selectedColor: customTeal,
+                              controller: dateTimeController,
+                              focusNode: _dateTimeFocusNode,
+                              keyboard: TextInputType.text,
+                              obscure: false,
+                              textInputAction: TextInputAction.done,
+                              inputFormatter: const [],
+                              label: 'Select Parking Date & Time',
+                              hint: 'Select Parking Date & Time',
+                              prefixIcon: Icon(
+                                Icons.calendar_today,
+                                color: customTeal,
+                                size: 14,
+                              ),
+                              suffixIcon: Padding(
+                                padding: const EdgeInsets.only(right: 8.0),
+                                child: Icon(
+                                  Icons.keyboard_arrow_down,
+                                  color: customTeal,
+                                  size: 20,
+                                ),
+                              ),
+                              readOnly: true,
+                              onTap: () async {
+                                _showDateTimePicker();
+                              },
+                            ),
+
+                        // const SizedBox(height: 20),
+                        // _buildSectionHeader("Payment Selection"),
+                        const SizedBox(height: 10),
+                        Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  const Text(
+                                    "Payment Type",
+                                    style: TextStyle(
+                                      fontSize: 14,
+                                      fontWeight: FontWeight.bold,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 10),
+                                  Wrap(
+                                    spacing: 4,
+                                    runSpacing: 4,
+                                    children: [
+                                      _buildRadioOption(
+                                        "On Entry",
+                                        _paymentType == "On Entry",
+                                        (v) =>
+                                            setState(() => _paymentType = v!),
+                                        fontSize: 9,
+                                      ),
+                                      _buildRadioOption(
+                                        "On Exit",
+                                        _paymentType == "On Exit",
+                                        (v) =>
+                                            setState(() => _paymentType = v!),
+                                        fontSize: 9,
+                                      ),
+                                    ],
+                                  ),
+                                ],
+                              ),
+                            ),
+                            if (_paymentType != "On Exit")
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    const Text(
+                                      "Payment Mode",
+                                      style: TextStyle(
+                                        fontSize: 14,
+                                        fontWeight: FontWeight.bold,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 10),
+                                    Wrap(
+                                      spacing: 4,
+                                      runSpacing: 4,
+                                      children: [
+                                        _buildRadioOption(
+                                          "Online",
+                                          _paymentMode == "Online",
+                                          (v) =>
+                                              setState(() => _paymentMode = v!),
+                                        ),
+                                        _buildRadioOption(
+                                          "Cash",
+                                          _paymentMode == "Cash",
+                                          (v) =>
+                                              setState(() => _paymentMode = v!),
+                                        ),
+                                      ],
+                                    ),
+                                  ],
+                                ),
+                              ),
+                          ],
+                        ),
+                        if (_paymentType != "On Exit") ...[
+                          const SizedBox(height: 15),
+
+                          if (_isPineLabsEnabled &&
+                              _paymentMode == 'Online') ...[
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      const Text(
+                                        "PineLabs Payment Method",
+                                        style: TextStyle(
+                                          fontSize: 14,
+                                          fontWeight: FontWeight.bold,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 10),
+                                      Wrap(
+                                        spacing: 4,
+                                        runSpacing: 4,
+                                        children: [
+                                          _buildRadioOption(
+                                            "Card",
+                                            _pinelabsPaymentMethod == "Card",
+                                            (v) => setState(
+                                              () => _pinelabsPaymentMethod = v!,
+                                            ),
+                                          ),
+                                          _buildRadioOption(
+                                            "UPI",
+                                            _pinelabsPaymentMethod == "UPI",
+                                            (v) => setState(
+                                              () => _pinelabsPaymentMethod = v!,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 15),
+                          ],
+
+                          if (_paymentMode == 'Online') _buildInlineUpiQr(),
+                        ],
+                        const SizedBox(height: 10),
+                        const SizedBox(height: 10),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Divider(
+                                color: Colors.grey.shade300,
+                                thickness: 1,
+                              ),
+                            ),
+                            const SizedBox(width: 10),
                             SizedBox(
-                              height: 130,
+                              height: 24,
+                              width: 24,
+                              child: Checkbox(
+                                value: _showOptionalInfo,
+                                activeColor: ColorUtils.primarycolor(),
+                                onChanged:
+                                    (val) => setState(
+                                      () => _showOptionalInfo = val!,
+                                    ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            GestureDetector(
+                              onTap:
+                                  () => setState(
+                                    () =>
+                                        _showOptionalInfo = !_showOptionalInfo,
+                                  ),
+                              child: Text(
+                                "Optional Information",
+                                style: GoogleFonts.poppins(
+                                  fontSize: 14,
+                                  fontWeight: FontWeight.bold,
+                                  color: Colors.black87,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Divider(
+                                color: Colors.grey.shade300,
+                                thickness: 1,
+                              ),
+                            ),
+                          ],
+                        ),
+
+                        if (_showOptionalInfo) ...[
+                          const SizedBox(height: 15),
+                          CusTextField(
+                            labelColor: customTeal,
+                            selectedColor: customTeal,
+                            controller: checkout,
+                            focusNode: _checkout,
+                            keyboard: TextInputType.text,
+                            obscure: false,
+                            textInputAction: TextInputAction.next,
+                            inputFormatter: const [],
+                            label: 'Tentative checkout date & time',
+                            hint: 'Tentative checkout date & time',
+                            prefixIcon: Icon(
+                              Icons.timer,
+                              color: customTeal,
+                              size: 14,
+                            ),
+                            suffixIcon: Padding(
+                              padding: const EdgeInsets.only(right: 8.0),
+                              child: Icon(
+                                Icons.keyboard_arrow_down,
+                                color: customTeal,
+                                size: 20,
+                              ),
+                            ),
+                            readOnly: true,
+                            onTap: _tenditivecheckout,
+                          ),
+                          const SizedBox(height: 15),
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            crossAxisAlignment: CrossAxisAlignment.center,
+                            children: [
+                              Expanded(
+                                child: _buildLabelAboveField(
+                                  label: 'Car Type',
+                                  child: _buildSmallField(
+                                    CartypeController,
+                                    _CartypeFocusNode,
+                                    'Model',
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: _buildLabelAboveField(
+                                  label: 'Person name',
+                                  child: _buildSmallField(
+                                    nameController,
+                                    _nameFocusNode,
+                                    'Name',
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: _buildLabelAboveField(
+                                  label: 'Mobile number',
+                                  child: _buildSmallField(
+                                    mobileController,
+                                    _mobileFocusNode,
+                                    'Mobile',
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 15),
+                          if (_valetEnabled)
+                            _buildLabelAboveField(
+                              label: 'Select Valet Driver',
+                              child: LayoutBuilder(
+                                builder: (context, constraints) {
+                                  return DropdownMenu<String>(
+                                    key: ValueKey(_valetDropdownKey),
+                                    initialSelection: _selectedValetDriverId,
+                                    width: constraints.maxWidth,
+                                    menuHeight: 250,
+                                    hintText: 'Select Driver',
+                                    textStyle: GoogleFonts.poppins(
+                                      fontSize: 12,
+                                    ),
+                                    inputDecorationTheme: InputDecorationTheme(
+                                      contentPadding:
+                                          const EdgeInsets.symmetric(
+                                            horizontal: 10,
+                                            vertical: 0,
+                                          ),
+                                      border: OutlineInputBorder(
+                                        borderRadius: BorderRadius.circular(8),
+                                        borderSide: BorderSide(
+                                          color: ColorUtils.primarycolor(),
+                                          width: 1,
+                                        ),
+                                      ),
+                                      enabledBorder: OutlineInputBorder(
+                                        borderRadius: BorderRadius.circular(8),
+                                        borderSide: BorderSide(
+                                          color: ColorUtils.primarycolor(),
+                                          width: 1,
+                                        ),
+                                      ),
+                                      focusedBorder: OutlineInputBorder(
+                                        borderRadius: BorderRadius.circular(8),
+                                        borderSide: BorderSide(
+                                          color: ColorUtils.primarycolor(),
+                                          width: 1.5,
+                                        ),
+                                      ),
+                                    ),
+                                    dropdownMenuEntries:
+                                        _valetDrivers.map((driver) {
+                                          final firstName =
+                                              driver['firstName']?.toString() ??
+                                              '';
+                                          final lastName =
+                                              driver['lastName']?.toString() ??
+                                              '';
+                                          final fullName =
+                                              '$firstName $lastName'.trim();
+
+                                          return DropdownMenuEntry<String>(
+                                            value:
+                                                driver['_id']?.toString() ??
+                                                driver['id']?.toString() ??
+                                                '',
+                                            label:
+                                                fullName.isNotEmpty
+                                                    ? fullName
+                                                    : 'Unknown Driver',
+                                            style: MenuItemButton.styleFrom(
+                                              textStyle: GoogleFonts.poppins(
+                                                fontSize: 12,
+                                              ),
+                                            ),
+                                          );
+                                        }).toList(),
+                                    onSelected: (value) {
+                                      if (value != null) {
+                                        setState(() {
+                                          _selectedValetDriverId = value;
+                                        });
+                                      }
+                                    },
+                                  );
+                                },
+                              ),
+                            ),
+                          const SizedBox(height: 15),
+                          // Vehicle images - capture from camera (only for Instant parking, when Vehicle Upload is ON)
+                          if (_selectedOption == 'Instant' &&
+                              _vehicleUploadEnabled) ...[
+                            Container(
+                              alignment: Alignment.centerLeft,
+                              child: Text(
+                                "Add Vehicle Image",
+                                style: GoogleFonts.poppins(
+                                  color: Colors.black,
+                                  fontWeight: FontWeight.bold,
+                                  fontSize: 14,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(height: 10),
+                            GestureDetector(
+                              onTap: _captureVehicleImage,
+                              child: CustomPaint(
+                                painter: DashedBorderPainter(
+                                  color: Colors.grey.shade400,
+                                ),
+                                child: Container(
+                                  padding: const EdgeInsets.all(20),
+                                  width: double.infinity,
+                                  child: Row(
+                                    mainAxisAlignment: MainAxisAlignment.center,
+                                    children: [
+                                      SvgPicture.asset(
+                                        'assets/svg/upload.svg',
+                                        height: 60,
+                                        fit: BoxFit.contain,
+                                      ),
+                                      const SizedBox(width: 20),
+                                      Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Text(
+                                            "Tap to capture",
+                                            style: GoogleFonts.poppins(
+                                              color: ColorUtils.primarycolor(),
+                                              fontWeight: FontWeight.bold,
+                                              fontSize: 14,
+                                            ),
+                                          ),
+                                          Text(
+                                            "JPG, PNG up to 5MB",
+                                            style: GoogleFonts.poppins(
+                                              color: Colors.grey,
+                                              fontSize: 12,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(height: 15),
+                          ],
+
+                          if (_vehicleImages.isNotEmpty) ...[
+                            const SizedBox(height: 12),
+                            SizedBox(
+                              height: 90,
                               child: ListView.builder(
                                 scrollDirection: Axis.horizontal,
                                 itemCount: _vehicleImages.length,
@@ -4875,105 +6081,28 @@ class _ChooseParkingPageState extends State<vendorChooseParkingPage> {
                                     padding: const EdgeInsets.only(right: 10),
                                     child: Stack(
                                       children: [
-                                        GestureDetector(
-                                          onTap: () {
-                                            showDialog(
-                                              context: context,
-                                              builder:
-                                                  (_) => Dialog(
-                                                    backgroundColor:
-                                                        Colors.transparent,
-                                                    insetPadding:
-                                                        const EdgeInsets.all(
-                                                          16,
-                                                        ),
-                                                    child: Stack(
-                                                      alignment:
-                                                          Alignment.topRight,
-                                                      children: [
-                                                        ClipRRect(
-                                                          borderRadius:
-                                                              BorderRadius.circular(
-                                                                12,
-                                                              ),
-                                                          child: Image.file(
-                                                            _vehicleImages[index],
-                                                          ),
-                                                        ),
-                                                        Positioned(
-                                                          top: 8,
-                                                          right: 8,
-                                                          child: GestureDetector(
-                                                            onTap:
-                                                                () =>
-                                                                    Navigator.pop(
-                                                                      context,
-                                                                    ),
-                                                            child: Container(
-                                                              padding:
-                                                                  const EdgeInsets.all(
-                                                                    6,
-                                                                  ),
-                                                              decoration: const BoxDecoration(
-                                                                color:
-                                                                    Colors
-                                                                        .black54,
-                                                                shape:
-                                                                    BoxShape
-                                                                        .circle,
-                                                              ),
-                                                              child: const Icon(
-                                                                Icons.close,
-                                                                color:
-                                                                    Colors
-                                                                        .white,
-                                                                size: 20,
-                                                              ),
-                                                            ),
-                                                          ),
-                                                        ),
-                                                      ],
-                                                    ),
-                                                  ),
-                                            );
-                                          },
-                                          child: Container(
-                                            decoration: BoxDecoration(
-                                              borderRadius:
-                                                  BorderRadius.circular(8),
-                                              border: Border.all(
-                                                color:
-                                                    ColorUtils.primarycolor(),
-                                                width: 1.5,
-                                              ),
-                                            ),
-                                            child: ClipRRect(
-                                              borderRadius:
-                                                  BorderRadius.circular(7),
-                                              child: Image.file(
-                                                _vehicleImages[index],
-                                                width:
-                                                    MediaQuery.of(
-                                                      context,
-                                                    ).size.width -
-                                                    30,
-                                                height: 130,
-                                                fit: BoxFit.cover,
-                                              ),
-                                            ),
+                                        ClipRRect(
+                                          borderRadius: BorderRadius.circular(
+                                            8,
+                                          ),
+                                          child: Image.file(
+                                            _vehicleImages[index],
+                                            width: 80,
+                                            height: 80,
+                                            fit: BoxFit.cover,
                                           ),
                                         ),
                                         Positioned(
-                                          top: 6,
-                                          right: 6,
+                                          top: 2,
+                                          right: 2,
                                           child: GestureDetector(
                                             behavior: HitTestBehavior.opaque,
                                             onTap:
                                                 () =>
                                                     _removeVehicleImage(index),
                                             child: Container(
-                                              width: 30,
-                                              height: 30,
+                                              width: 24,
+                                              height: 24,
                                               decoration: BoxDecoration(
                                                 color: Colors.red.shade600,
                                                 shape: BoxShape.circle,
@@ -4984,16 +6113,16 @@ class _ChooseParkingPageState extends State<vendorChooseParkingPage> {
                                                 boxShadow: [
                                                   BoxShadow(
                                                     color: Colors.black
-                                                        .withOpacity(0.35),
-                                                    blurRadius: 4,
-                                                    offset: const Offset(0, 2),
+                                                        .withOpacity(0.3),
+                                                    blurRadius: 3,
+                                                    offset: const Offset(0, 1),
                                                   ),
                                                 ],
                                               ),
                                               child: const Center(
                                                 child: Icon(
                                                   Icons.close_rounded,
-                                                  size: 18,
+                                                  size: 14,
                                                   color: Colors.white,
                                                 ),
                                               ),
@@ -5006,857 +6135,17 @@ class _ChooseParkingPageState extends State<vendorChooseParkingPage> {
                                 },
                               ),
                             ),
-                            const SizedBox(height: 8),
-                          ] else
-                            const SizedBox(height: 10),
-                          // Input Fields Row
-                          Row(
-                            children: [
-                              if (_isValetSelected && _isValetUIApplicable())
-                                Expanded(
-                                  flex: 2,
-                                  child: _buildLabelAboveField(
-                                    label: 'Valet Token',
-                                    child: _buildSmallField(
-                                      _valetTokenController,
-                                      _valetTokenFocusNode,
-                                      'Token',
-                                      borderRadius: BorderRadius.circular(8),
-                                      keyboardType: TextInputType.number,
-                                      enabled: _isValetSelected,
-                                    ),
-                                  ),
-                                ),
-                              if (_isValetSelected && _isValetUIApplicable())
-                                const SizedBox(width: 5),
-                              Expanded(
-                                flex: 3,
-                                child: _buildLabelAboveField(
-                                  label: 'Enter Vehicle No *',
-                                  labelColor: Colors.grey,
-                                  child: _buildSmallField(
-                                    carController,
-                                    _carFocusNode,
-                                    'Vehicle No',
-                                    isRequired: true,
-                                    autofocus: false,
-                                    borderRadius: BorderRadius.circular(8),
-                                    keyboardType: TextInputType.number,
-                                    inputFormatters: [UpperCaseTextFormatter()],
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(width: 5),
-                              _buildCameraIconButton(),
-                              if (_isValetSelected && _isValetUIApplicable())
-                                const SizedBox(width: 5),
-                              if (_isValetSelected && _isValetUIApplicable())
-                                Expanded(
-                                  flex: 3,
-                                  child: _buildLabelAboveField(
-                                    label: 'Parking Location',
-                                    child: _buildSmallField(
-                                      _valetLocationController,
-                                      _valetLocationFocusNode,
-                                      'Location',
-                                      borderRadius: BorderRadius.circular(8),
-                                      enabled: _isValetSelected,
-                                    ),
-                                  ),
-                                ),
-                            ],
-                          ),
-                        ],
-                      ),
-
-                      const SizedBox(height: 20),
-                      Builder(
-                        builder: (context) {
-                          final vehicleTypeForPricing =
-                              _currentVehicleTypeForPricing();
-                          final weeklyAmtStr = _cleanAmountForReceipt(
-                            _getChargeAmountByTypePattern(
-                                  vehicleTypeForPricing,
-                                  RegExp(r"weekly", caseSensitive: false),
-                                ) ??
-                                "0",
-                          );
-                          final day15AmtStr = _cleanAmountForReceipt(
-                            _getChargeAmountByTypePattern(
-                                  vehicleTypeForPricing,
-                                  RegExp(r"15.?days?", caseSensitive: false),
-                                ) ??
-                                "0",
-                          );
-                          final monthlyAmtStr = _cleanAmountForReceipt(
-                            _getChargeAmountByTypePattern(
-                                  vehicleTypeForPricing,
-                                  RegExp(
-                                    r"^monthly$|monthly",
-                                    caseSensitive: false,
-                                  ),
-                                ) ??
-                                "0",
-                          );
-
-                          final isInstantDisabled =
-                              !(_enabledSettings['${vehicleTypeForPricing.toLowerCase()}Temporary'] ??
-                                  true);
-                          final isWeeklyDisabled =
-                              !(_enabledSettings['${vehicleTypeForPricing.toLowerCase()}Weekly'] ??
-                                  false);
-                          final is15DayDisabled =
-                              !(_enabledSettings['${vehicleTypeForPricing.toLowerCase()}15Day'] ??
-                                  false);
-                          final isMonthlyDisabled =
-                              !(_enabledSettings['${vehicleTypeForPricing.toLowerCase()}Monthly'] ??
-                                  false);
-
-                          return Row(
-                            children: [
-                              _buildModeButton(
-                                "Instant\nParking",
-                                _selectedOption == 'Instant' &&
-                                    _selectedPass == null,
-                                () {
-                                  setState(() {
-                                    _selectedOption = 'Instant';
-                                    isHourly = true;
-                                    _selectedPass =
-                                        null; // Always clear pass when standard Instant is chosen
-                                    dateTimeController.text =
-                                        _getFormattedCurrentDateTime();
-                                  });
-                                },
-                                bottomText:
-                                    _instantCompactPricingText(
-                                      _currentVehicleTypeForPricing(),
-                                    ) ??
-                                    '',
-                                isDisabled: isInstantDisabled,
-                              ),
-                              const SizedBox(width: 8),
-                              _buildModeButton(
-                                "Weekly\nPass",
-                                _selectedOption == 'Subscription' &&
-                                    dropdownValue == "Weekly Subscription",
-                                () {
-                                  setState(() {
-                                    _selectedOption = 'Subscription';
-                                    dropdownValue = "Weekly Subscription";
-                                    _selectedPass = null;
-                                    dateTimeController.clear();
-                                    subscriptionDateTimeController.clear();
-                                  });
-                                },
-                                bottomText: '₹$weeklyAmtStr',
-                                isDisabled: isWeeklyDisabled,
-                              ),
-                              const SizedBox(width: 8),
-                              _buildModeButton(
-                                "15 Days\nPass",
-                                _selectedOption == 'Subscription' &&
-                                    dropdownValue == "15 Days Subscription",
-                                () {
-                                  setState(() {
-                                    _selectedOption = 'Subscription';
-                                    dropdownValue = "15 Days Subscription";
-                                    _selectedPass = null;
-                                    dateTimeController.clear();
-                                    subscriptionDateTimeController.clear();
-                                  });
-                                },
-                                bottomText: '₹$day15AmtStr',
-                                isDisabled: is15DayDisabled,
-                              ),
-                              const SizedBox(width: 8),
-                              _buildModeButton(
-                                "Monthly\nSubscription",
-                                _selectedOption == 'Subscription' &&
-                                    dropdownValue == "Monthly Subscription",
-                                () {
-                                  setState(() {
-                                    _selectedOption = 'Subscription';
-                                    dropdownValue = "Monthly Subscription";
-                                    _selectedPass = null;
-                                    dateTimeController.clear();
-                                    subscriptionDateTimeController.clear();
-                                  });
-                                },
-                                bottomText: '₹$monthlyAmtStr',
-                                isDisabled: isMonthlyDisabled,
-                              ),
-                            ],
-                          );
-                        },
-                      ),
-                      // Keep legacy panel available but hidden (amounts now live under each button).
-                      Offstage(
-                        offstage: true,
-                        child: _buildPricingSummaryPanel(),
-                      ),
-                      const SizedBox(height: 15),
-                      // Show amount on each pass button (12/24/48/72).
-                      Builder(
-                        builder: (context) {
-                          final vehicleTypeForPricing =
-                              _currentVehicleTypeForPricing();
-                          final hr12AmtStr = _cleanAmountForReceipt(
-                            _getPassAmountForVehicle(
-                                  vehicleTypeForPricing,
-                                  12,
-                                ) ??
-                                '0',
-                          );
-                          final hr24AmtStr = _cleanAmountForReceipt(
-                            _getFullDayAmountForVehicle(
-                                  vehicleTypeForPricing,
-                                ) ??
-                                '0',
-                          );
-                          final hr48AmtStr = _cleanAmountForReceipt(
-                            _getPassAmountForVehicle(
-                                  vehicleTypeForPricing,
-                                  48,
-                                ) ??
-                                '0',
-                          );
-                          final hr72AmtStr = _cleanAmountForReceipt(
-                            _getPassAmountForVehicle(
-                                  vehicleTypeForPricing,
-                                  72,
-                                ) ??
-                                '0',
-                          );
-
-                          final is12hDisabled =
-                              !(_enabledSettings['${vehicleTypeForPricing.toLowerCase()}12h'] ??
-                                  false);
-                          final is24hDisabled =
-                              !(_enabledSettings['${vehicleTypeForPricing.toLowerCase()}FullDay'] ??
-                                  false);
-                          final is48hDisabled =
-                              !(_enabledSettings['${vehicleTypeForPricing.toLowerCase()}48h'] ??
-                                  false);
-                          final is72hDisabled =
-                              !(_enabledSettings['${vehicleTypeForPricing.toLowerCase()}72h'] ??
-                                  false);
-
-                          return Row(
-                            children: [
-                              _buildPassButton(
-                                12,
-                                _selectedPass == 12,
-                                () => _handlePassSelection(12),
-                                bottomText: '₹$hr12AmtStr',
-                                isDisabled: is12hDisabled,
-                              ),
-                              const SizedBox(width: 5),
-                              _buildPassButton(
-                                24,
-                                _selectedPass == 24,
-                                () => _handlePassSelection(24),
-                                topText: "Full Day",
-                                bottomText: '₹$hr24AmtStr',
-                                isDisabled: is24hDisabled,
-                              ),
-                              const SizedBox(width: 5),
-                              _buildPassButton(
-                                48,
-                                _selectedPass == 48,
-                                () => _handlePassSelection(48),
-                                bottomText: '₹$hr48AmtStr',
-                                isDisabled: is48hDisabled,
-                              ),
-                              const SizedBox(width: 5),
-                              _buildPassButton(
-                                72,
-                                _selectedPass == 72,
-                                () => _handlePassSelection(72),
-                                bottomText: '₹$hr72AmtStr',
-                                isDisabled: is72hDisabled,
-                              ),
-                            ],
-                          );
-                        },
-                      ),
-                      const SizedBox(height: 15),
-                      Row(
-                        children: [
-                          _buildActionButton(
-                            "Book Now",
-                            Icons.check_circle,
-                            ColorUtils.primarycolor(),
-                            _registerParking,
-                            isDisabled: !_bookEnabled,
-                            isLoading:
-                                _isLoading && _activeLoadingButton == 'bookNow',
-                          ),
-                          if (_printEnabled) ...[
-                            const SizedBox(width: 8),
-                            _buildActionButton(
-                              "Book and Print",
-                              Icons.print,
-                              ColorUtils.primarycolor(),
-                              _bookAndPrint,
-                              isDisabled: !_bookEnabled,
-                              isLoading:
-                                  _isLoading &&
-                                  _activeLoadingButton == 'bookAndPrint',
-                            ),
+                            // const SizedBox(height: 10),
                           ],
                         ],
-                      ),
-                      if (_exitEnabled || _bookAndShowEnabled) ...[
-                        const SizedBox(height: 8),
-                        Row(
-                          children: [
-                            if (_exitEnabled)
-                              _buildActionButton(
-                                (_isPineLabsEnabled && _paymentMode == 'Online')
-                                    ? "Pay Now"
-                                    : "Print and Exit",
-                                (_isPineLabsEnabled && _paymentMode == 'Online')
-                                    ? Icons.payment
-                                    : Icons.exit_to_app,
-                                ColorUtils.primarycolor(),
-                                (_isPineLabsEnabled && _paymentMode == 'Online')
-                                    ? _payNowAndPrint
-                                    : _printAndExit,
-                                isDisabled: !_bookEnabled,
-                                isLoading:
-                                    _isLoading &&
-                                    (_activeLoadingButton == 'printAndExit' ||
-                                        _activeLoadingButton == 'payNow'),
-                              ),
-                            if (_exitEnabled && _bookAndShowEnabled)
-                              const SizedBox(width: 8),
-                            if (_bookAndShowEnabled)
-                              _buildActionButton(
-                                "Book and Show",
-                                Icons.qr_code_2,
-                                ColorUtils.primarycolor(),
-                                _bookAndShow,
-                                isDisabled: !_bookEnabled,
-                                isLoading:
-                                    _isLoading &&
-                                    _activeLoadingButton == 'bookAndShow',
-                              ),
-                          ],
-                        ),
                       ],
-                      const SizedBox(height: 15),
-                      // Compact Date/Time Picker with grey background for Instant, white for others
-                      _selectedOption == 'Instant'
-                          ? greyfield(
-                            labelColor: customTeal,
-                            selectedColor: customTeal,
-                            controller: dateTimeController,
-                            focusNode: _dateTimeFocusNode,
-                            keyboard: TextInputType.text,
-                            obscure: false,
-                            textInputAction: TextInputAction.done,
-                            inputFormatter: const [],
-                            label: 'Select Parking Date & Time',
-                            hint: 'Select Parking Date & Time',
-                            prefixIcon: Icon(
-                              Icons.calendar_today,
-                              color: customTeal,
-                              size: 14,
-                            ),
-                            suffixIcon: Padding(
-                              padding: const EdgeInsets.only(right: 8.0),
-                              child: Icon(
-                                Icons.keyboard_arrow_down,
-                                color: customTeal,
-                                size: 20,
-                              ),
-                            ),
-                            readOnly: true,
-                            onTap: null, // Not editable for Instant
-                          )
-                          : CusTextField(
-                            labelColor: customTeal,
-                            selectedColor: customTeal,
-                            controller: dateTimeController,
-                            focusNode: _dateTimeFocusNode,
-                            keyboard: TextInputType.text,
-                            obscure: false,
-                            textInputAction: TextInputAction.done,
-                            inputFormatter: const [],
-                            label: 'Select Parking Date & Time',
-                            hint: 'Select Parking Date & Time',
-                            prefixIcon: Icon(
-                              Icons.calendar_today,
-                              color: customTeal,
-                              size: 14,
-                            ),
-                            suffixIcon: Padding(
-                              padding: const EdgeInsets.only(right: 8.0),
-                              child: Icon(
-                                Icons.keyboard_arrow_down,
-                                color: customTeal,
-                                size: 20,
-                              ),
-                            ),
-                            readOnly: true,
-                            onTap: () async {
-                              _showDateTimePicker();
-                            },
-                          ),
-
-                      // const SizedBox(height: 20),
-                      // _buildSectionHeader("Payment Selection"),
-                      const SizedBox(height: 10),
-                      Row(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                const Text(
-                                  "Payment Type",
-                                  style: TextStyle(
-                                    fontSize: 14,
-                                    fontWeight: FontWeight.bold,
-                                  ),
-                                ),
-                                const SizedBox(height: 10),
-                                Wrap(
-                                  spacing: 4,
-                                  runSpacing: 4,
-                                  children: [
-                                    _buildRadioOption(
-                                      "On Entry",
-                                      _paymentType == "On Entry",
-                                      (v) => setState(() => _paymentType = v!),
-                                      fontSize: 9,
-                                    ),
-                                    _buildRadioOption(
-                                      "On Exit",
-                                      _paymentType == "On Exit",
-                                      (v) => setState(() => _paymentType = v!),
-                                      fontSize: 9,
-                                    ),
-                                  ],
-                                ),
-                              ],
-                            ),
-                          ),
-                          if (_paymentType != "On Exit")
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  const Text(
-                                    "Payment Mode",
-                                    style: TextStyle(
-                                      fontSize: 14,
-                                      fontWeight: FontWeight.bold,
-                                    ),
-                                  ),
-                                  const SizedBox(height: 10),
-                                  Wrap(
-                                    spacing: 4,
-                                    runSpacing: 4,
-                                    children: [
-                                      _buildRadioOption(
-                                        "Online",
-                                        _paymentMode == "Online",
-                                        (v) => setState(() => _paymentMode = v!),
-                                      ),
-                                      _buildRadioOption(
-                                        "Cash",
-                                        _paymentMode == "Cash",
-                                        (v) => setState(() => _paymentMode = v!),
-                                      ),
-                                    ],
-                                  ),
-                                ],
-                              ),
-                            ),
-                        ],
-                      ),
-                      if (_paymentType != "On Exit") ...[
-                        const SizedBox(height: 15),
-
-                        if (_isPineLabsEnabled && _paymentMode == 'Online') ...[
-                          Row(
-                            children: [
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    const Text(
-                                      "PineLabs Payment Method",
-                                      style: TextStyle(
-                                        fontSize: 14,
-                                        fontWeight: FontWeight.bold,
-                                      ),
-                                    ),
-                                    const SizedBox(height: 10),
-                                    Wrap(
-                                      spacing: 4,
-                                      runSpacing: 4,
-                                      children: [
-                                        _buildRadioOption(
-                                          "Card",
-                                          _pinelabsPaymentMethod == "Card",
-                                          (v) => setState(
-                                            () => _pinelabsPaymentMethod = v!,
-                                          ),
-                                        ),
-                                        _buildRadioOption(
-                                          "UPI",
-                                          _pinelabsPaymentMethod == "UPI",
-                                          (v) => setState(
-                                            () => _pinelabsPaymentMethod = v!,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 15),
-                        ],
-
-                        if (_paymentMode == 'Online') _buildInlineUpiQr(),
-                      ],
-                      const SizedBox(height: 10),
-                      const SizedBox(height: 10),
-                      Row(
-                        children: [
-                          Expanded(
-                            child: Divider(
-                              color: Colors.grey.shade300,
-                              thickness: 1,
-                            ),
-                          ),
-                          const SizedBox(width: 10),
-                          SizedBox(
-                            height: 24,
-                            width: 24,
-                            child: Checkbox(
-                              value: _showOptionalInfo,
-                              activeColor: ColorUtils.primarycolor(),
-                              onChanged:
-                                  (val) =>
-                                      setState(() => _showOptionalInfo = val!),
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          GestureDetector(
-                            onTap:
-                                () => setState(
-                                  () => _showOptionalInfo = !_showOptionalInfo,
-                                ),
-                            child: Text(
-                              "Optional Information",
-                              style: GoogleFonts.poppins(
-                                fontSize: 14,
-                                fontWeight: FontWeight.bold,
-                                color: Colors.black87,
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: Divider(
-                              color: Colors.grey.shade300,
-                              thickness: 1,
-                            ),
-                          ),
-                        ],
-                      ),
-
-                      if (_showOptionalInfo) ...[
-                        const SizedBox(height: 15),
-                        CusTextField(
-                          labelColor: customTeal,
-                          selectedColor: customTeal,
-                          controller: checkout,
-                          focusNode: _checkout,
-                          keyboard: TextInputType.text,
-                          obscure: false,
-                          textInputAction: TextInputAction.next,
-                          inputFormatter: const [],
-                          label: 'Tentative checkout date & time',
-                          hint: 'Tentative checkout date & time',
-                          prefixIcon: Icon(
-                            Icons.timer,
-                            color: customTeal,
-                            size: 14,
-                          ),
-                          suffixIcon: Padding(
-                            padding: const EdgeInsets.only(right: 8.0),
-                            child: Icon(
-                              Icons.keyboard_arrow_down,
-                              color: customTeal,
-                              size: 20,
-                            ),
-                          ),
-                          readOnly: true,
-                          onTap: _tenditivecheckout,
-                        ),
-                        const SizedBox(height: 15),
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          crossAxisAlignment: CrossAxisAlignment.center,
-                          children: [
-                            Expanded(
-                              child: _buildLabelAboveField(
-                                label: 'Car Type',
-                                child: _buildSmallField(
-                                  CartypeController,
-                                  _CartypeFocusNode,
-                                  'Model',
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: _buildLabelAboveField(
-                                label: 'Person name',
-                                child: _buildSmallField(
-                                  nameController,
-                                  _nameFocusNode,
-                                  'Name',
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: _buildLabelAboveField(
-                                label: 'Mobile number',
-                                child: _buildSmallField(
-                                  mobileController,
-                                  _mobileFocusNode,
-                                  'Mobile',
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 15),
-                        if (_valetEnabled)
-                          _buildLabelAboveField(
-                            label: 'Select Valet Driver',
-                            child: LayoutBuilder(
-                              builder: (context, constraints) {
-                                return DropdownMenu<String>(
-                                  key: ValueKey(_valetDropdownKey),
-                                  initialSelection: _selectedValetDriverId,
-                                  width: constraints.maxWidth,
-                                  menuHeight: 250,
-                                  hintText: 'Select Driver',
-                                  textStyle: GoogleFonts.poppins(fontSize: 12),
-                                  inputDecorationTheme: InputDecorationTheme(
-                                    contentPadding: const EdgeInsets.symmetric(
-                                      horizontal: 10,
-                                      vertical: 0,
-                                    ),
-                                    border: OutlineInputBorder(
-                                      borderRadius: BorderRadius.circular(8),
-                                      borderSide: BorderSide(
-                                        color: ColorUtils.primarycolor(),
-                                        width: 1,
-                                      ),
-                                    ),
-                                    enabledBorder: OutlineInputBorder(
-                                      borderRadius: BorderRadius.circular(8),
-                                      borderSide: BorderSide(
-                                        color: ColorUtils.primarycolor(),
-                                        width: 1,
-                                      ),
-                                    ),
-                                    focusedBorder: OutlineInputBorder(
-                                      borderRadius: BorderRadius.circular(8),
-                                      borderSide: BorderSide(
-                                        color: ColorUtils.primarycolor(),
-                                        width: 1.5,
-                                      ),
-                                    ),
-                                  ),
-                                  dropdownMenuEntries:
-                                      _valetDrivers.map((driver) {
-                                        final firstName =
-                                            driver['firstName']?.toString() ??
-                                            '';
-                                        final lastName =
-                                            driver['lastName']?.toString() ??
-                                            '';
-                                        final fullName =
-                                            '$firstName $lastName'.trim();
-
-                                        return DropdownMenuEntry<String>(
-                                          value:
-                                              driver['_id']?.toString() ??
-                                              driver['id']?.toString() ??
-                                              '',
-                                          label:
-                                              fullName.isNotEmpty
-                                                  ? fullName
-                                                  : 'Unknown Driver',
-                                          style: MenuItemButton.styleFrom(
-                                            textStyle: GoogleFonts.poppins(
-                                              fontSize: 12,
-                                            ),
-                                          ),
-                                        );
-                                      }).toList(),
-                                  onSelected: (value) {
-                                    if (value != null) {
-                                      setState(() {
-                                        _selectedValetDriverId = value;
-                                      });
-                                    }
-                                  },
-                                );
-                              },
-                            ),
-                          ),
-                        const SizedBox(height: 15),
-                        // Vehicle images - capture from camera (only for Instant parking, when Vehicle Upload is ON)
-                        if (_selectedOption == 'Instant' &&
-                            _vehicleUploadEnabled) ...[
-                          Container(
-                            alignment: Alignment.centerLeft,
-                            child: Text(
-                              "Add Vehicle Image",
-                              style: GoogleFonts.poppins(
-                                color: Colors.black,
-                                fontWeight: FontWeight.bold,
-                                fontSize: 14,
-                              ),
-                            ),
-                          ),
-                          const SizedBox(height: 10),
-                          GestureDetector(
-                            onTap: _captureVehicleImage,
-                            child: CustomPaint(
-                              painter: DashedBorderPainter(
-                                color: Colors.grey.shade400,
-                              ),
-                              child: Container(
-                                padding: const EdgeInsets.all(20),
-                                width: double.infinity,
-                                child: Row(
-                                  mainAxisAlignment: MainAxisAlignment.center,
-                                  children: [
-                                    SvgPicture.asset(
-                                      'assets/svg/upload.svg',
-                                      height: 60,
-                                      fit: BoxFit.contain,
-                                    ),
-                                    const SizedBox(width: 20),
-                                    Column(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        Text(
-                                          "Tap to capture",
-                                          style: GoogleFonts.poppins(
-                                            color: ColorUtils.primarycolor(),
-                                            fontWeight: FontWeight.bold,
-                                            fontSize: 14,
-                                          ),
-                                        ),
-                                        Text(
-                                          "JPG, PNG up to 5MB",
-                                          style: GoogleFonts.poppins(
-                                            color: Colors.grey,
-                                            fontSize: 12,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ),
-                          ),
-                          const SizedBox(height: 15),
-                        ],
-
-                        if (_vehicleImages.isNotEmpty) ...[
-                          const SizedBox(height: 12),
-                          SizedBox(
-                            height: 90,
-                            child: ListView.builder(
-                              scrollDirection: Axis.horizontal,
-                              itemCount: _vehicleImages.length,
-                              itemBuilder: (context, index) {
-                                return Padding(
-                                  padding: const EdgeInsets.only(right: 10),
-                                  child: Stack(
-                                    children: [
-                                      ClipRRect(
-                                        borderRadius: BorderRadius.circular(8),
-                                        child: Image.file(
-                                          _vehicleImages[index],
-                                          width: 80,
-                                          height: 80,
-                                          fit: BoxFit.cover,
-                                        ),
-                                      ),
-                                      Positioned(
-                                        top: 2,
-                                        right: 2,
-                                        child: GestureDetector(
-                                          behavior: HitTestBehavior.opaque,
-                                          onTap:
-                                              () => _removeVehicleImage(index),
-                                          child: Container(
-                                            width: 24,
-                                            height: 24,
-                                            decoration: BoxDecoration(
-                                              color: Colors.red.shade600,
-                                              shape: BoxShape.circle,
-                                              border: Border.all(
-                                                color: Colors.white,
-                                                width: 1.5,
-                                              ),
-                                              boxShadow: [
-                                                BoxShadow(
-                                                  color: Colors.black
-                                                      .withOpacity(0.3),
-                                                  blurRadius: 3,
-                                                  offset: const Offset(0, 1),
-                                                ),
-                                              ],
-                                            ),
-                                            child: const Center(
-                                              child: Icon(
-                                                Icons.close_rounded,
-                                                size: 14,
-                                                color: Colors.white,
-                                              ),
-                                            ),
-                                          ),
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                );
-                              },
-                            ),
-                          ),
-                          // const SizedBox(height: 10),
-                        ],
-                      ],
-                    ],
+                    ),
                   ),
                 ),
               ),
             ),
           ),
-        ),
-      );
+        );
   }
 
   Widget infoRow({

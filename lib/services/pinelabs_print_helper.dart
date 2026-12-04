@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'package:mywheels/services/plutus_smart.dart';
+import 'package:mywheels/utils/sts_utils.dart';
 
 class PineLabsPrintHelper {
   static Future<String> detectPineLabsPrinter() async {
@@ -49,15 +50,18 @@ class PineLabsPrintHelper {
       ]
     };
     
-    if (!isEntryReceipt) {
+    final bool isFixedPassOrSub = isPassOrSubscriptionSts(sts ?? bookType, bookType);
+    if (!isEntryReceipt || isFixedPassOrSub) {
       if (duration.isNotEmpty) {
         (printData["PrintData"] as List).add(
           {"PrintDataType": "0", "PrinterWidth": 24, "IsCenterLogo": false, "PrintData": "Duration: $duration", "IsBold": false, "IsCenter": false}
         );
       }
-      (printData["PrintData"] as List).add(
-        {"PrintDataType": "0", "PrinterWidth": 24, "IsCenterLogo": false, "PrintData": "Amount: Rs. $amount", "IsBold": true, "IsCenter": true}
-      );
+      if (amount.isNotEmpty && amount != '0') {
+        (printData["PrintData"] as List).add(
+          {"PrintDataType": "0", "PrinterWidth": 24, "IsCenterLogo": false, "PrintData": "Amount: Rs. $amount", "IsBold": true, "IsCenter": true}
+        );
+      }
     }
     
     (printData["PrintData"] as List).addAll([

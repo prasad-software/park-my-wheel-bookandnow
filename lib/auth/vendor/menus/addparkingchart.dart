@@ -1,8 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:mywheels/pageloader.dart';
+import 'package:mywheels/services/local_db_service.dart';
 
-
+import 'package:mywheels/services/local_db_service.dart';
 import '../../../config/authconfig.dart';
 import '../../../config/colorcode.dart';
 import 'package:http/http.dart' as http;
@@ -56,14 +57,28 @@ class _addcarminimumchargeState extends State<addcarminimumcharge> {
     });
 
     try {
-      parkingEntries.add({
-        'type': selectedParkingType!,
-        'amount': amount.text,
-        'category': "Car",
-        'chargeid': "A",
-      });
-      amount.clear();
-      selectedParkingType = null;
+      if (selectedParkingType != null && amount.text.isNotEmpty) {
+        final parsedAmt = double.tryParse(amount.text.trim()) ?? 0.0;
+        final typeStr = selectedParkingType!;
+        final match = RegExp(r'0\s*(?:to|-)\s*(\d+)').firstMatch(typeStr);
+        final initHours = match != null ? (int.tryParse(match.group(1)!) ?? 1) : 1;
+        LocalDbService.saveLocalInitialCharge(
+          vendorId: widget.vendorid,
+          category: 'Car',
+          type: typeStr,
+          amount: parsedAmt,
+          initialHours: initHours,
+        );
+
+        parkingEntries.add({
+          'type': selectedParkingType!,
+          'amount': amount.text,
+          'category': "Car",
+          'chargeid': "A",
+        });
+        amount.clear();
+        selectedParkingType = null;
+      }
 
       final body = {
         'vendorid': widget.vendorid,
@@ -149,20 +164,55 @@ class _addcarminimumchargeState extends State<addcarminimumcharge> {
 
             amount.text = charges[0]['amount']?.toString() ?? '';
             print("Amount text: ${amount.text}");
+
+            if (selectedParkingType != null && amount.text.isNotEmpty) {
+              final parsedAmt = double.tryParse(amount.text.trim()) ?? 0.0;
+              final match = RegExp(r'0\s*(?:to|-)\s*(\d+)').firstMatch(selectedParkingType!);
+              final initHours = match != null ? (int.tryParse(match.group(1)!) ?? 1) : 1;
+              LocalDbService.saveLocalInitialCharge(
+                vendorId: widget.vendorid,
+                category: 'Car',
+                type: selectedParkingType!,
+                amount: parsedAmt,
+                initialHours: initHours,
+              );
+            }
           } else {
             print("No charges found.");
+            final cached = LocalDbService.getLocalInitialCharge(
+              vendorId: widget.vendorid,
+              category: 'Car',
+            );
+            if (cached != null) {
+              selectedParkingType = cached['type']?.toString();
+              amount.text = (cached['amount'] ?? '').toString();
+            }
           }
         });
       } else {
-        // ScaffoldMessenger.of(context).showSnackBar(
-        //   SnackBar(content: Text("Failed to fetch charges: ${response.body}")),
-        // );
+        final cached = LocalDbService.getLocalInitialCharge(
+          vendorId: widget.vendorid,
+          category: 'Car',
+        );
+        if (cached != null) {
+          setState(() {
+            selectedParkingType = cached['type']?.toString();
+            amount.text = (cached['amount'] ?? '').toString();
+          });
+        }
       }
     } catch (e) {
       print("Error during fetch: $e");
-      // ScaffoldMessenger.of(context).showSnackBar(
-      //   SnackBar(content: Text("Error fetching charges: $e")),
-      // );
+      final cached = LocalDbService.getLocalInitialCharge(
+        vendorId: widget.vendorid,
+        category: 'Car',
+      );
+      if (cached != null) {
+        setState(() {
+          selectedParkingType = cached['type']?.toString();
+          amount.text = (cached['amount'] ?? '').toString();
+        });
+      }
     } finally {
       setState(() {
         _isLoading = false;
@@ -482,20 +532,55 @@ class _addbikeminimumchargeState extends State<addbikeminimumcharge>with SingleT
 
             amount.text = charges[0]['amount']?.toString() ?? '';
             print("Amount text: ${amount.text}");
+
+            if (selectedParkingType != null && amount.text.isNotEmpty) {
+              final parsedAmt = double.tryParse(amount.text.trim()) ?? 0.0;
+              final match = RegExp(r'0\s*(?:to|-)\s*(\d+)').firstMatch(selectedParkingType!);
+              final initHours = match != null ? (int.tryParse(match.group(1)!) ?? 1) : 1;
+              LocalDbService.saveLocalInitialCharge(
+                vendorId: widget.vendorid,
+                category: 'Car',
+                type: selectedParkingType!,
+                amount: parsedAmt,
+                initialHours: initHours,
+              );
+            }
           } else {
             print("No charges found.");
+            final cached = LocalDbService.getLocalInitialCharge(
+              vendorId: widget.vendorid,
+              category: 'Car',
+            );
+            if (cached != null) {
+              selectedParkingType = cached['type']?.toString();
+              amount.text = (cached['amount'] ?? '').toString();
+            }
           }
         });
       } else {
-        // ScaffoldMessenger.of(context).showSnackBar(
-        //   SnackBar(content: Text("Failed to fetch charges: ${response.body}")),
-        // );
+        final cached = LocalDbService.getLocalInitialCharge(
+          vendorId: widget.vendorid,
+          category: 'Car',
+        );
+        if (cached != null) {
+          setState(() {
+            selectedParkingType = cached['type']?.toString();
+            amount.text = (cached['amount'] ?? '').toString();
+          });
+        }
       }
     } catch (e) {
       print("Error during fetch: $e");
-      // ScaffoldMessenger.of(context).showSnackBar(
-      //   SnackBar(content: Text("Error fetching charges: $e")),
-      // );
+      final cached = LocalDbService.getLocalInitialCharge(
+        vendorId: widget.vendorid,
+        category: 'Car',
+      );
+      if (cached != null) {
+        setState(() {
+          selectedParkingType = cached['type']?.toString();
+          amount.text = (cached['amount'] ?? '').toString();
+        });
+      }
     } finally {
       setState(() {
         _isLoading = false;
@@ -809,20 +894,55 @@ class _addothersminimumchargeState extends State<addothersminimumcharge> {
 
             amount.text = charges[0]['amount']?.toString() ?? '';
             print("Amount text: ${amount.text}");
+
+            if (selectedParkingType != null && amount.text.isNotEmpty) {
+              final parsedAmt = double.tryParse(amount.text.trim()) ?? 0.0;
+              final match = RegExp(r'0\s*(?:to|-)\s*(\d+)').firstMatch(selectedParkingType!);
+              final initHours = match != null ? (int.tryParse(match.group(1)!) ?? 1) : 1;
+              LocalDbService.saveLocalInitialCharge(
+                vendorId: widget.vendorid,
+                category: 'Car',
+                type: selectedParkingType!,
+                amount: parsedAmt,
+                initialHours: initHours,
+              );
+            }
           } else {
             print("No charges found.");
+            final cached = LocalDbService.getLocalInitialCharge(
+              vendorId: widget.vendorid,
+              category: 'Car',
+            );
+            if (cached != null) {
+              selectedParkingType = cached['type']?.toString();
+              amount.text = (cached['amount'] ?? '').toString();
+            }
           }
         });
       } else {
-        // ScaffoldMessenger.of(context).showSnackBar(
-        //   SnackBar(content: Text("Failed to fetch charges: ${response.body}")),
-        // );
+        final cached = LocalDbService.getLocalInitialCharge(
+          vendorId: widget.vendorid,
+          category: 'Car',
+        );
+        if (cached != null) {
+          setState(() {
+            selectedParkingType = cached['type']?.toString();
+            amount.text = (cached['amount'] ?? '').toString();
+          });
+        }
       }
     } catch (e) {
       print("Error during fetch: $e");
-      // ScaffoldMessenger.of(context).showSnackBar(
-      //   SnackBar(content: Text("Error fetching charges: $e")),
-      // );
+      final cached = LocalDbService.getLocalInitialCharge(
+        vendorId: widget.vendorid,
+        category: 'Car',
+      );
+      if (cached != null) {
+        setState(() {
+          selectedParkingType = cached['type']?.toString();
+          amount.text = (cached['amount'] ?? '').toString();
+        });
+      }
     } finally {
       setState(() {
         _isLoading = false;
@@ -1035,6 +1155,20 @@ class _addcaradditionalchargeState extends State<addcaradditionalcharge> {
 
     try {
       if (selectedParkingType != null && amount.text.isNotEmpty) {
+        final parsedAmt = double.tryParse(amount.text.trim()) ?? 0.0;
+        final typeStr = selectedParkingType!;
+        final match = RegExp(r'(\d+)').firstMatch(typeStr);
+        final blockHours = match != null ? (int.tryParse(match.group(1)!) ?? 1) : 1;
+        LocalDbService.saveLocalAdditionalCharge(
+          vendorId: widget.vendorid,
+          category: 'Car',
+          type: typeStr,
+          amount: parsedAmt,
+          blockHours: blockHours,
+        );
+
+
+
         parkingEntries.add({
           'type': selectedParkingType!,
           'amount': amount.text,
@@ -1139,20 +1273,57 @@ class _addcaradditionalchargeState extends State<addcaradditionalcharge> {
 
             amount.text = charges[0]['amount']?.toString() ?? '';
             print("Amount text: ${amount.text}");
+
+            if (selectedParkingType != null && amount.text.isNotEmpty) {
+              final parsedAmt = double.tryParse(amount.text.trim()) ?? 0.0;
+              final match = RegExp(r'(\d+)').firstMatch(selectedParkingType!);
+              final blockHours = match != null ? (int.tryParse(match.group(1)!) ?? 1) : 1;
+              LocalDbService.saveLocalAdditionalCharge(
+                vendorId: widget.vendorid,
+                category: 'Car',
+                type: selectedParkingType!,
+                amount: parsedAmt,
+                blockHours: blockHours,
+              );
+            }
+
+
           } else {
             print("No charges found.");
+            final cached = LocalDbService.getLocalAdditionalCharge(
+              vendorId: widget.vendorid,
+              category: 'Car',
+            );
+            if (cached != null) {
+              selectedParkingType = cached['type']?.toString();
+              amount.text = (cached['amount'] ?? '').toString();
+            }
           }
         });
       } else {
-        // ScaffoldMessenger.of(context).showSnackBar(
-        //   SnackBar(content: Text("Failed to fetch charges: ${response.body}")),
-        // );
+        final cached = LocalDbService.getLocalAdditionalCharge(
+          vendorId: widget.vendorid,
+          category: 'Car',
+        );
+        if (cached != null) {
+          setState(() {
+            selectedParkingType = cached['type']?.toString();
+            amount.text = (cached['amount'] ?? '').toString();
+          });
+        }
       }
     } catch (e) {
       print("Error during fetch: $e");
-      // ScaffoldMessenger.of(context).showSnackBar(
-      //   SnackBar(content: Text("Error fetching charges: $e")),
-      // );
+      final cached = LocalDbService.getLocalAdditionalCharge(
+        vendorId: widget.vendorid,
+        category: 'Car',
+      );
+      if (cached != null) {
+        setState(() {
+          selectedParkingType = cached['type']?.toString();
+          amount.text = (cached['amount'] ?? '').toString();
+        });
+      }
     } finally {
       setState(() {
         _isLoading = false;
@@ -1365,6 +1536,20 @@ class _addbikeadditionalchargeState extends State<addbikeadditionalcharge> {
 
     try {
       if (selectedParkingType != null && amount.text.isNotEmpty) {
+        final parsedAmt = double.tryParse(amount.text.trim()) ?? 0.0;
+        final typeStr = selectedParkingType!;
+        final match = RegExp(r'(\d+)').firstMatch(typeStr);
+        final blockHours = match != null ? (int.tryParse(match.group(1)!) ?? 1) : 1;
+        LocalDbService.saveLocalAdditionalCharge(
+          vendorId: widget.vendorid,
+          category: 'Bike',
+          type: typeStr,
+          amount: parsedAmt,
+          blockHours: blockHours,
+        );
+
+
+
         parkingEntries.add({
           'type': selectedParkingType!,
           'amount': amount.text,
@@ -1467,20 +1652,57 @@ class _addbikeadditionalchargeState extends State<addbikeadditionalcharge> {
 
             amount.text = charges[0]['amount']?.toString() ?? '';
             print("Amount text: ${amount.text}");
+
+            if (selectedParkingType != null && amount.text.isNotEmpty) {
+              final parsedAmt = double.tryParse(amount.text.trim()) ?? 0.0;
+              final match = RegExp(r'(\d+)').firstMatch(selectedParkingType!);
+              final blockHours = match != null ? (int.tryParse(match.group(1)!) ?? 1) : 1;
+              LocalDbService.saveLocalAdditionalCharge(
+                vendorId: widget.vendorid,
+                category: 'Bike',
+                type: selectedParkingType!,
+                amount: parsedAmt,
+                blockHours: blockHours,
+              );
+            }
+
+
           } else {
             print("No charges found.");
+            final cached = LocalDbService.getLocalAdditionalCharge(
+              vendorId: widget.vendorid,
+              category: 'Bike',
+            );
+            if (cached != null) {
+              selectedParkingType = cached['type']?.toString();
+              amount.text = (cached['amount'] ?? '').toString();
+            }
           }
         });
       } else {
-        // ScaffoldMessenger.of(context).showSnackBar(
-        //   SnackBar(content: Text("Failed to fetch charges: ${response.body}")),
-        // );
+        final cached = LocalDbService.getLocalAdditionalCharge(
+          vendorId: widget.vendorid,
+          category: 'Bike',
+        );
+        if (cached != null) {
+          setState(() {
+            selectedParkingType = cached['type']?.toString();
+            amount.text = (cached['amount'] ?? '').toString();
+          });
+        }
       }
     } catch (e) {
       print("Error during fetch: $e");
-      // ScaffoldMessenger.of(context).showSnackBar(
-      //   SnackBar(content: Text("Error fetching charges: $e")),
-      // );
+      final cached = LocalDbService.getLocalAdditionalCharge(
+        vendorId: widget.vendorid,
+        category: 'Bike',
+      );
+      if (cached != null) {
+        setState(() {
+          selectedParkingType = cached['type']?.toString();
+          amount.text = (cached['amount'] ?? '').toString();
+        });
+      }
     } finally {
       setState(() {
         _isLoading = false;
@@ -1690,6 +1912,20 @@ class _addothersadditionalchargeState extends State<addothersadditionalcharge> {
 
     try {
       if (selectedParkingType != null && amount.text.isNotEmpty) {
+        final parsedAmt = double.tryParse(amount.text.trim()) ?? 0.0;
+        final typeStr = selectedParkingType!;
+        final match = RegExp(r'(\d+)').firstMatch(typeStr);
+        final blockHours = match != null ? (int.tryParse(match.group(1)!) ?? 1) : 1;
+        LocalDbService.saveLocalAdditionalCharge(
+          vendorId: widget.vendorid,
+          category: 'Others',
+          type: typeStr,
+          amount: parsedAmt,
+          blockHours: blockHours,
+        );
+
+
+
         parkingEntries.add({
           'type': selectedParkingType!,
           'amount': amount.text,
@@ -1792,20 +2028,57 @@ class _addothersadditionalchargeState extends State<addothersadditionalcharge> {
 
             amount.text = charges[0]['amount']?.toString() ?? '';
             print("Amount text: ${amount.text}");
+
+            if (selectedParkingType != null && amount.text.isNotEmpty) {
+              final parsedAmt = double.tryParse(amount.text.trim()) ?? 0.0;
+              final match = RegExp(r'(\d+)').firstMatch(selectedParkingType!);
+              final blockHours = match != null ? (int.tryParse(match.group(1)!) ?? 1) : 1;
+              LocalDbService.saveLocalAdditionalCharge(
+                vendorId: widget.vendorid,
+                category: 'Others',
+                type: selectedParkingType!,
+                amount: parsedAmt,
+                blockHours: blockHours,
+              );
+            }
+
+
           } else {
             print("No charges found.");
+            final cached = LocalDbService.getLocalAdditionalCharge(
+              vendorId: widget.vendorid,
+              category: 'Others',
+            );
+            if (cached != null) {
+              selectedParkingType = cached['type']?.toString();
+              amount.text = (cached['amount'] ?? '').toString();
+            }
           }
         });
       } else {
-        // ScaffoldMessenger.of(context).showSnackBar(
-        //   SnackBar(content: Text("Failed to fetch charges: ${response.body}")),
-        // );
+        final cached = LocalDbService.getLocalAdditionalCharge(
+          vendorId: widget.vendorid,
+          category: 'Others',
+        );
+        if (cached != null) {
+          setState(() {
+            selectedParkingType = cached['type']?.toString();
+            amount.text = (cached['amount'] ?? '').toString();
+          });
+        }
       }
     } catch (e) {
       print("Error during fetch: $e");
-      // ScaffoldMessenger.of(context).showSnackBar(
-      //   SnackBar(content: Text("Error fetching charges: $e")),
-      // );
+      final cached = LocalDbService.getLocalAdditionalCharge(
+        vendorId: widget.vendorid,
+        category: 'Others',
+      );
+      if (cached != null) {
+        setState(() {
+          selectedParkingType = cached['type']?.toString();
+          amount.text = (cached['amount'] ?? '').toString();
+        });
+      }
     } finally {
       setState(() {
         _isLoading = false;
@@ -2119,20 +2392,55 @@ class _addcarfulldayState extends State<addcarfullday> {
 
             amount.text = charges[0]['amount']?.toString() ?? '';
             print("Amount text: ${amount.text}");
+
+            if (selectedParkingType != null && amount.text.isNotEmpty) {
+              final parsedAmt = double.tryParse(amount.text.trim()) ?? 0.0;
+              final match = RegExp(r'0\s*(?:to|-)\s*(\d+)').firstMatch(selectedParkingType!);
+              final initHours = match != null ? (int.tryParse(match.group(1)!) ?? 1) : 1;
+              LocalDbService.saveLocalInitialCharge(
+                vendorId: widget.vendorid,
+                category: 'Car',
+                type: selectedParkingType!,
+                amount: parsedAmt,
+                initialHours: initHours,
+              );
+            }
           } else {
             print("No charges found.");
+            final cached = LocalDbService.getLocalInitialCharge(
+              vendorId: widget.vendorid,
+              category: 'Car',
+            );
+            if (cached != null) {
+              selectedParkingType = cached['type']?.toString();
+              amount.text = (cached['amount'] ?? '').toString();
+            }
           }
         });
       } else {
-        // ScaffoldMessenger.of(context).showSnackBar(
-        //   SnackBar(content: Text("Failed to fetch charges: ${response.body}")),
-        // );
+        final cached = LocalDbService.getLocalInitialCharge(
+          vendorId: widget.vendorid,
+          category: 'Car',
+        );
+        if (cached != null) {
+          setState(() {
+            selectedParkingType = cached['type']?.toString();
+            amount.text = (cached['amount'] ?? '').toString();
+          });
+        }
       }
     } catch (e) {
       print("Error during fetch: $e");
-      // ScaffoldMessenger.of(context).showSnackBar(
-      //   SnackBar(content: Text("Error fetching charges: $e")),
-      // );
+      final cached = LocalDbService.getLocalInitialCharge(
+        vendorId: widget.vendorid,
+        category: 'Car',
+      );
+      if (cached != null) {
+        setState(() {
+          selectedParkingType = cached['type']?.toString();
+          amount.text = (cached['amount'] ?? '').toString();
+        });
+      }
     } finally {
       setState(() {
         _isLoading = false;
@@ -2444,20 +2752,55 @@ class _addbikefulldayState extends State<addbikefullday> {
 
             amount.text = charges[0]['amount']?.toString() ?? '';
             print("Amount text: ${amount.text}");
+
+            if (selectedParkingType != null && amount.text.isNotEmpty) {
+              final parsedAmt = double.tryParse(amount.text.trim()) ?? 0.0;
+              final match = RegExp(r'0\s*(?:to|-)\s*(\d+)').firstMatch(selectedParkingType!);
+              final initHours = match != null ? (int.tryParse(match.group(1)!) ?? 1) : 1;
+              LocalDbService.saveLocalInitialCharge(
+                vendorId: widget.vendorid,
+                category: 'Car',
+                type: selectedParkingType!,
+                amount: parsedAmt,
+                initialHours: initHours,
+              );
+            }
           } else {
             print("No charges found.");
+            final cached = LocalDbService.getLocalInitialCharge(
+              vendorId: widget.vendorid,
+              category: 'Car',
+            );
+            if (cached != null) {
+              selectedParkingType = cached['type']?.toString();
+              amount.text = (cached['amount'] ?? '').toString();
+            }
           }
         });
       } else {
-        // ScaffoldMessenger.of(context).showSnackBar(
-        //   SnackBar(content: Text("Failed to fetch charges: ${response.body}")),
-        // );
+        final cached = LocalDbService.getLocalInitialCharge(
+          vendorId: widget.vendorid,
+          category: 'Car',
+        );
+        if (cached != null) {
+          setState(() {
+            selectedParkingType = cached['type']?.toString();
+            amount.text = (cached['amount'] ?? '').toString();
+          });
+        }
       }
     } catch (e) {
       print("Error during fetch: $e");
-      // ScaffoldMessenger.of(context).showSnackBar(
-      //   SnackBar(content: Text("Error fetching charges: $e")),
-      // );
+      final cached = LocalDbService.getLocalInitialCharge(
+        vendorId: widget.vendorid,
+        category: 'Car',
+      );
+      if (cached != null) {
+        setState(() {
+          selectedParkingType = cached['type']?.toString();
+          amount.text = (cached['amount'] ?? '').toString();
+        });
+      }
     } finally {
       setState(() {
         _isLoading = false;
@@ -2768,20 +3111,55 @@ class _addothersfulldayState extends State<addothersfullday> {
 
             amount.text = charges[0]['amount']?.toString() ?? '';
             print("Amount text: ${amount.text}");
+
+            if (selectedParkingType != null && amount.text.isNotEmpty) {
+              final parsedAmt = double.tryParse(amount.text.trim()) ?? 0.0;
+              final match = RegExp(r'0\s*(?:to|-)\s*(\d+)').firstMatch(selectedParkingType!);
+              final initHours = match != null ? (int.tryParse(match.group(1)!) ?? 1) : 1;
+              LocalDbService.saveLocalInitialCharge(
+                vendorId: widget.vendorid,
+                category: 'Car',
+                type: selectedParkingType!,
+                amount: parsedAmt,
+                initialHours: initHours,
+              );
+            }
           } else {
             print("No charges found.");
+            final cached = LocalDbService.getLocalInitialCharge(
+              vendorId: widget.vendorid,
+              category: 'Car',
+            );
+            if (cached != null) {
+              selectedParkingType = cached['type']?.toString();
+              amount.text = (cached['amount'] ?? '').toString();
+            }
           }
         });
       } else {
-        // ScaffoldMessenger.of(context).showSnackBar(
-        //   SnackBar(content: Text("Failed to fetch charges: ${response.body}")),
-        // );
+        final cached = LocalDbService.getLocalInitialCharge(
+          vendorId: widget.vendorid,
+          category: 'Car',
+        );
+        if (cached != null) {
+          setState(() {
+            selectedParkingType = cached['type']?.toString();
+            amount.text = (cached['amount'] ?? '').toString();
+          });
+        }
       }
     } catch (e) {
       print("Error during fetch: $e");
-      // ScaffoldMessenger.of(context).showSnackBar(
-      //   SnackBar(content: Text("Error fetching charges: $e")),
-      // );
+      final cached = LocalDbService.getLocalInitialCharge(
+        vendorId: widget.vendorid,
+        category: 'Car',
+      );
+      if (cached != null) {
+        setState(() {
+          selectedParkingType = cached['type']?.toString();
+          amount.text = (cached['amount'] ?? '').toString();
+        });
+      }
     } finally {
       setState(() {
         _isLoading = false;
@@ -3091,20 +3469,55 @@ class _addMonthlysubscriptionState extends State<addMonthlysubscription> {
 
             amount.text = charges[0]['amount']?.toString() ?? '';
             print("Amount text: ${amount.text}");
+
+            if (selectedParkingType != null && amount.text.isNotEmpty) {
+              final parsedAmt = double.tryParse(amount.text.trim()) ?? 0.0;
+              final match = RegExp(r'0\s*(?:to|-)\s*(\d+)').firstMatch(selectedParkingType!);
+              final initHours = match != null ? (int.tryParse(match.group(1)!) ?? 1) : 1;
+              LocalDbService.saveLocalInitialCharge(
+                vendorId: widget.vendorid,
+                category: 'Car',
+                type: selectedParkingType!,
+                amount: parsedAmt,
+                initialHours: initHours,
+              );
+            }
           } else {
             print("No charges found.");
+            final cached = LocalDbService.getLocalInitialCharge(
+              vendorId: widget.vendorid,
+              category: 'Car',
+            );
+            if (cached != null) {
+              selectedParkingType = cached['type']?.toString();
+              amount.text = (cached['amount'] ?? '').toString();
+            }
           }
         });
       } else {
-        // ScaffoldMessenger.of(context).showSnackBar(
-        //   SnackBar(content: Text("Failed to fetch charges: ${response.body}")),
-        // );
+        final cached = LocalDbService.getLocalInitialCharge(
+          vendorId: widget.vendorid,
+          category: 'Car',
+        );
+        if (cached != null) {
+          setState(() {
+            selectedParkingType = cached['type']?.toString();
+            amount.text = (cached['amount'] ?? '').toString();
+          });
+        }
       }
     } catch (e) {
       print("Error during fetch: $e");
-      // ScaffoldMessenger.of(context).showSnackBar(
-      //   SnackBar(content: Text("Error fetching charges: $e")),
-      // );
+      final cached = LocalDbService.getLocalInitialCharge(
+        vendorId: widget.vendorid,
+        category: 'Car',
+      );
+      if (cached != null) {
+        setState(() {
+          selectedParkingType = cached['type']?.toString();
+          amount.text = (cached['amount'] ?? '').toString();
+        });
+      }
     } finally {
       setState(() {
         _isLoading = false;
@@ -3416,20 +3829,55 @@ class _addbikeMonthlysubscriptionState extends State<addbikeMonthlysubscription>
 
             amount.text = charges[0]['amount']?.toString() ?? '';
             print("Amount text: ${amount.text}");
+
+            if (selectedParkingType != null && amount.text.isNotEmpty) {
+              final parsedAmt = double.tryParse(amount.text.trim()) ?? 0.0;
+              final match = RegExp(r'0\s*(?:to|-)\s*(\d+)').firstMatch(selectedParkingType!);
+              final initHours = match != null ? (int.tryParse(match.group(1)!) ?? 1) : 1;
+              LocalDbService.saveLocalInitialCharge(
+                vendorId: widget.vendorid,
+                category: 'Car',
+                type: selectedParkingType!,
+                amount: parsedAmt,
+                initialHours: initHours,
+              );
+            }
           } else {
             print("No charges found.");
+            final cached = LocalDbService.getLocalInitialCharge(
+              vendorId: widget.vendorid,
+              category: 'Car',
+            );
+            if (cached != null) {
+              selectedParkingType = cached['type']?.toString();
+              amount.text = (cached['amount'] ?? '').toString();
+            }
           }
         });
       } else {
-        // ScaffoldMessenger.of(context).showSnackBar(
-        //   SnackBar(content: Text("Failed to fetch charges: ${response.body}")),
-        // );
+        final cached = LocalDbService.getLocalInitialCharge(
+          vendorId: widget.vendorid,
+          category: 'Car',
+        );
+        if (cached != null) {
+          setState(() {
+            selectedParkingType = cached['type']?.toString();
+            amount.text = (cached['amount'] ?? '').toString();
+          });
+        }
       }
     } catch (e) {
       print("Error during fetch: $e");
-      // ScaffoldMessenger.of(context).showSnackBar(
-      //   SnackBar(content: Text("Error fetching charges: $e")),
-      // );
+      final cached = LocalDbService.getLocalInitialCharge(
+        vendorId: widget.vendorid,
+        category: 'Car',
+      );
+      if (cached != null) {
+        setState(() {
+          selectedParkingType = cached['type']?.toString();
+          amount.text = (cached['amount'] ?? '').toString();
+        });
+      }
     } finally {
       setState(() {
         _isLoading = false;
@@ -3738,20 +4186,55 @@ class _addothersMonthlysubscriptionState extends State<addothersMonthlysubscript
 
             amount.text = charges[0]['amount']?.toString() ?? '';
             print("Amount text: ${amount.text}");
+
+            if (selectedParkingType != null && amount.text.isNotEmpty) {
+              final parsedAmt = double.tryParse(amount.text.trim()) ?? 0.0;
+              final match = RegExp(r'0\s*(?:to|-)\s*(\d+)').firstMatch(selectedParkingType!);
+              final initHours = match != null ? (int.tryParse(match.group(1)!) ?? 1) : 1;
+              LocalDbService.saveLocalInitialCharge(
+                vendorId: widget.vendorid,
+                category: 'Car',
+                type: selectedParkingType!,
+                amount: parsedAmt,
+                initialHours: initHours,
+              );
+            }
           } else {
             print("No charges found.");
+            final cached = LocalDbService.getLocalInitialCharge(
+              vendorId: widget.vendorid,
+              category: 'Car',
+            );
+            if (cached != null) {
+              selectedParkingType = cached['type']?.toString();
+              amount.text = (cached['amount'] ?? '').toString();
+            }
           }
         });
       } else {
-        // ScaffoldMessenger.of(context).showSnackBar(
-        //   SnackBar(content: Text("Failed to fetch charges: ${response.body}")),
-        // );
+        final cached = LocalDbService.getLocalInitialCharge(
+          vendorId: widget.vendorid,
+          category: 'Car',
+        );
+        if (cached != null) {
+          setState(() {
+            selectedParkingType = cached['type']?.toString();
+            amount.text = (cached['amount'] ?? '').toString();
+          });
+        }
       }
     } catch (e) {
       print("Error during fetch: $e");
-      // ScaffoldMessenger.of(context).showSnackBar(
-      //   SnackBar(content: Text("Error fetching charges: $e")),
-      // );
+      final cached = LocalDbService.getLocalInitialCharge(
+        vendorId: widget.vendorid,
+        category: 'Car',
+      );
+      if (cached != null) {
+        setState(() {
+          selectedParkingType = cached['type']?.toString();
+          amount.text = (cached['amount'] ?? '').toString();
+        });
+      }
     } finally {
       setState(() {
         _isLoading = false;
